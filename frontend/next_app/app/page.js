@@ -11,5 +11,10 @@ export default function Home() {
     router.replace(readToken() ? "/chat" : "/login");
   }, [router]);
 
-  return <main className="shell"><div className="card">Loading…</div></main>;
+  return (
+    <div className="page-loading">
+      <span className="spinner" aria-hidden="true" />
+      <span>Loading DistriMind...</span>
+    </div>
+  );
 }

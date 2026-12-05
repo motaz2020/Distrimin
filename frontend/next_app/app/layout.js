@@ -1,17 +1,16 @@
 import "./globals.css";
-import Nav from "../components/Nav";
+import AppShell from "../components/AppShell";
 
 export const metadata = {
-  title: "DistriMin Web Console",
-  description: "Role-aware retail and distribution operations console",
+  title: "DistriMind Console",
+  description: "AI-powered FMCG distribution and retail management platform",
 };
 
 export default function RootLayout({ children }) {
   return (
-    <html lang="en">
+    <html lang="en" data-theme="dark" suppressHydrationWarning>
       <body>
-        <Nav />
-        {children}
+        <AppShell>{children}</AppShell>
       </body>
     </html>
   );
