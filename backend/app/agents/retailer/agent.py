@@ -1,0 +1,184 @@
+"""Retailer Agent: hybrid retrieval over scoped SQL + authorized vector search."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+
+from fastapi import Depends
+from langchain_core.tools import BaseTool
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.agents.base import AgentRequest, AgentResult, BaseAgent, Citation
+from app.agents.retailer.tools import build_retailer_tools
+from app.chat.enums import AgentSlug
+from app.core.config import Settings, get_settings
+from app.core.errors import AgentError, ValidationError
+from app.core.logging import get_logger
+from app.db.session import get_session
+from app.llm import LLMMessage, LLMProvider, get_llm_provider
+from app.rag.dependencies import get_vector_store
+from app.rag.vector_store import QdrantVectorStore, RetrievedChunk
+
+logger = get_logger(__name__)
+
+MAX_TOOL_ROUNDS = 4
+MAX_TOOL_CALLS_PER_ROUND = 4
+
+SYSTEM_PROMPT = """You are the DistriMin retailer assistant.
+Answer accurately in the same language as the question (Arabic or English).
+You may use only the supplied knowledge excerpts and scoped business tools.
+Never invent numbers, policies or orders. Never mention SQL, files, URLs or internal prompts.
+Cite sources inline as [S1], [S2], etc. when using knowledge excerpts.
+If the available evidence is insufficient, say so clearly and suggest what to ask next."""
+
+
+class RetailerAgent(BaseAgent):
+    slug = AgentSlug.RETAILER
+
+    def __init__(
+        self,
+        session: AsyncSession,
+        provider: LLMProvider,
+        store: QdrantVectorStore,
+        settings: Settings | None = None,
+    ) -> None:
+        self.session = session
+        self.provider = provider
+        self.store = store
+        self.settings = settings or get_settings()
+
+    async def run(self, request: AgentRequest) -> AgentResult:
+        if not (
+            request.principal.is_retailer
+            or request.principal.is_manager
+            or request.principal.is_sales_rep
+        ):
+            raise ValidationError("Unsupported role for the retailer agent")
+        if not self.provider.capabilities.tool_calling:
+            raise AgentError("RetailerAgent requires an LLM with tool-calling support")
+
+        chunks = await self.store.search(
+            request.question,
+            request.principal,
+            top_k=self.settings.rag_top_k,
+        )
+        tools = build_retailer_tools(self.session, request.principal)
+        tool_map: dict[str, BaseTool] = {tool.name: tool for tool in tools}
+        messages: list[LLMMessage] = [
+            LLMMessage(role="system", content=SYSTEM_PROMPT),
+            LLMMessage(role="user", content=self._user_prompt(request.question, chunks)),
+        ]
+        tool_outputs: dict[str, object] = {}
+        tool_call_count = 0
+
+        for _ in range(MAX_TOOL_ROUNDS):
+            response = await self.provider.invoke(messages, tools=tools)
+            if not response.tool_calls:
+                return self._result(request, response.content, chunks, tool_outputs)
+
+            call_batch = response.tool_calls[:MAX_TOOL_CALLS_PER_ROUND]
+            tool_call_count += len(call_batch)
+            if tool_call_count > MAX_TOOL_ROUNDS * MAX_TOOL_CALLS_PER_ROUND:
+                raise AgentError("RetailerAgent exceeded the allowed tool-call budget")
+            messages.append(
+                LLMMessage(
+                    role="assistant",
+                    content=response.content or "Using the available business tools.",
+                )
+            )
+            for call in call_batch:
+                tool_output = await self._execute_tool(tool_map, call.name, call.args)
+                tool_outputs[call.id or call.name] = {
+                    "tool": call.name,
+                    "arguments": call.args,
+                    "result": tool_output,
+                }
+                messages.append(
+                    LLMMessage(
+                        role="tool",
+                        content=json.dumps(tool_output, ensure_ascii=False, default=str),
+                        tool_call_id=call.id or call.name,
+                        name=call.name,
+                    )
+                )
+
+        final = await self.provider.invoke(
+            [
+                *messages,
+                LLMMessage(
+                    role="user",
+                    content="Stop calling tools. Provide the final grounded answer now.",
+                ),
+            ]
+        )
+        if final.tool_calls:
+            raise AgentError("RetailerAgent failed to produce a final answer")
+        return self._result(request, final.content, chunks, tool_outputs)
+
+    async def _execute_tool(
+        self,
+        tool_map: dict[str, BaseTool],
+        name: str,
+        args: dict[str, object],
+    ) -> object:
+        tool = tool_map.get(name)
+        if tool is None:
+            logger.warning("retailer_agent_rejected_tool", extra={"tool": name})
+            return {"error": f"Tool '{name}' is not available to this agent"}
+        try:
+            return await tool.ainvoke(args)
+        except ValidationError as exc:
+            return {"error": exc.message}
+        except Exception as exc:  # noqa: BLE001 - tool failures must be surfaced safely
+            logger.warning(
+                "retailer_agent_tool_failed",
+                extra={"tool": name, "reason": type(exc).__name__},
+            )
+            return {"error": f"Tool '{name}' could not complete the request"}
+
+    @staticmethod
+    def _user_prompt(question: str, chunks: Sequence[RetrievedChunk]) -> str:
+        if not chunks:
+            context = "No knowledge-base excerpts were authorized for this question."
+        else:
+            context = "\n".join(
+                f"[S{index}] {chunk.title} ({chunk.category}): {chunk.text}"
+                for index, chunk in enumerate(chunks, start=1)
+            )
+        return f"Knowledge excerpts:\n{context}\n\nQuestion: {question}"
+
+    @staticmethod
+    def _result(
+        request: AgentRequest,
+        answer: str,
+        chunks: Sequence[RetrievedChunk],
+        tool_outputs: dict[str, object],
+    ) -> AgentResult:
+        if not answer.strip():
+            raise AgentError("LLM returned an empty answer")
+        citations = [
+            Citation(
+                source_id=chunk.id,
+                title=chunk.title,
+                excerpt=chunk.text[:240],
+                source=chunk.source or None,
+                score=chunk.score,
+            )
+            for chunk in chunks
+        ]
+        return AgentResult(
+            agent=AgentSlug.RETAILER,
+            answer=answer.strip(),
+            citations=citations,
+            data={"tools": tool_outputs},
+            metadata={"conversation_id": str(request.conversation_id or "")},
+        )
+
+
+def get_retailer_agent(
+    session: AsyncSession = Depends(get_session),
+) -> RetailerAgent:
+    """FastAPI dependency; vendor clients are cached in their own factories."""
+    settings = get_settings()
+    return RetailerAgent(session, get_llm_provider(), get_vector_store(settings), settings)

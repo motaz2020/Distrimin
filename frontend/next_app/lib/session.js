@@ -1,0 +1,33 @@
+"use client";
+
+const TOKEN_KEY = "distribmin_access_token";
+const USER_KEY = "distribmin_user";
+
+export function saveSession(tokens, user) {
+  localStorage.setItem(TOKEN_KEY, tokens.access_token);
+  localStorage.setItem(USER_KEY, JSON.stringify(user));
+}
+
+export function readToken() {
+  if (typeof window === "undefined") return null;
+  return localStorage.getItem(TOKEN_KEY);
+}
+
+export function readUser() {
+  if (typeof window === "undefined") return null;
+  try {
+    const value = localStorage.getItem(USER_KEY);
+    return value ? JSON.parse(value) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearSession() {
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(USER_KEY);
+}
+
+export function userRole() {
+  return readUser()?.role || null;
+}
