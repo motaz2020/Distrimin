@@ -133,13 +133,18 @@ def resume_execution(
 @celery_app.task(bind=True, name="app.workers.tasks.ingest_knowledge_base")
 @tracked_task("ingest_knowledge_base")
 def ingest_knowledge_base(self: Task, recreate: bool = False, document_dirs: list[str] | None = None) -> int:
-    """Ingest curated and optional filesystem documents into Qdrant."""
+    """Ingest the knowledge documents (backend/knowledge, or the given folders) into Qdrant."""
     settings = get_settings()
 
     async def work() -> int:
-        documents = list(seed_knowledge_base.CURATED_DOCUMENTS)
-        for directory in document_dirs or []:
-            documents.extend(seed_knowledge_base.load_documents(directory))
+        if document_dirs:
+            documents = [
+                document
+                for directory in document_dirs
+                for document in seed_knowledge_base.load_knowledge_documents(directory)
+            ]
+        else:
+            documents = seed_knowledge_base.load_knowledge_documents()
         return await seed_knowledge_base.ingest(settings, documents, recreate=recreate)
 
     try:

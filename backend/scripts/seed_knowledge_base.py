@@ -1,93 +1,41 @@
-"""Ingest the curated knowledge base into Qdrant.
+"""Ingest the knowledge base documents into Qdrant.
+
+The documents are JSON files in backend/knowledge/ (a different folder can be
+given with --documents-dir). Keep only .json files in that folder: the loader
+treats .md and .txt files as PUBLIC FAQ documents.
 
 Usage (from backend/, with Qdrant running):
     python -m scripts.seed_knowledge_base --recreate
-    python -m scripts.seed_knowledge_base --documents-dir ./knowledge
+    python -m scripts.seed_knowledge_base --documents-dir ./other-folder
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+from pathlib import Path
 
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging, get_logger
 from app.rag.chunking import chunk_document
-from app.rag.documents import (
-    Document,
-    DocumentCategory,
-    DocumentVisibility,
-    load_documents,
-)
+from app.rag.documents import Document, load_documents
 from app.rag.dependencies import get_embedding_provider
 from app.rag.vector_store import QdrantVectorStore, build_qdrant_client
 
 logger = get_logger(__name__)
 
-CURATED_DOCUMENTS: tuple[Document, ...] = (
-    Document(
-        id="returns-policy",
-        title="Returns and credit policy",
-        category=DocumentCategory.POLICY,
-        visibility=DocumentVisibility.PUBLIC,
-        text=(
-            "Retailers may request a return authorization within 14 days of delivery. "
-            "Products must be unopened and in resalable condition. Approved returns are "
-            "credited to the retailer account within 7 business days. "
-            "سياسة الإرجاع: يمكن للبائع طلب إذن إرجاع خلال 14 يوما من التسليم، "
-            "ويجب أن تكون المنتجات غير مفتوحة وبحالة قابلة لإعادة البيع."
-        ),
-        source="curated://policies/returns",
-    ),
-    Document(
-        id="ordering-guide",
-        title="Ordering and delivery guide",
-        category=DocumentCategory.ORDERING,
-        visibility=DocumentVisibility.PUBLIC,
-        text=(
-            "Standard orders are confirmed within one business day and delivered within "
-            "three to five business days depending on the assigned route. Expedited orders "
-            "must be placed before 14:00 local time. Order status changes are visible in "
-            "the retailer portal."
-        ),
-        source="curated://guides/ordering",
-    ),
-    Document(
-        id="product-catalog-overview",
-        title="Product catalog overview",
-        category=DocumentCategory.PRODUCT,
-        visibility=DocumentVisibility.PUBLIC,
-        text=(
-            "The catalog is grouped into eight categories and includes stable SKUs, unit "
-            "prices and product descriptions. Use the product lookup tool for current "
-            "prices and availability instead of relying on this overview."
-        ),
-        source="curated://catalog/overview",
-    ),
-    Document(
-        id="internal-support-escalation",
-        title="Internal support escalation matrix",
-        category=DocumentCategory.OTHER,
-        visibility=DocumentVisibility.INTERNAL,
-        text=(
-            "Manager and sales representative accounts may access internal support "
-            "escalation guidance. Retailer accounts never receive internal documents."
-        ),
-        source="curated://internal/support",
-    ),
-    Document(
-        id="arabic-retailer-faq",
-        title="الأسئلة الشائعة للبائعين",
-        category=DocumentCategory.FAQ,
-        visibility=DocumentVisibility.PUBLIC,
-        text=(
-            "كيف أتحقق من حالة طلبي؟ يمكنك الاستعلام عن حالة الطلب من خلال سجل الطلبات في بوابة البائعين. "
-            "مدة التسليم المعتادة من ثلاثة إلى خمسة أيام عمل. "
-            "للاستفسارات الخاصة بمنتج معين، استخدم اسم المنتج أو رمز SKU."
-        ),
-        source="curated://faq/arabic",
-    ),
-)
+DEFAULT_DOCUMENTS_DIR = Path(__file__).resolve().parents[1] / "knowledge"
+
+
+def load_knowledge_documents(directory: str | Path | None = None) -> list[Document]:
+    """Load the knowledge documents (backend/knowledge by default)."""
+    folder = Path(directory) if directory else DEFAULT_DOCUMENTS_DIR
+    if not folder.is_dir():
+        raise SystemExit(
+            f"Knowledge folder not found: {folder}. "
+            "Put the .json document files there or pass --documents-dir."
+        )
+    return load_documents(folder)
 
 
 async def ingest(
@@ -118,7 +66,7 @@ async def ingest(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Seed the Qdrant knowledge base")
-    parser.add_argument("--documents-dir", help="Optional directory with JSON/TXT/MD documents")
+    parser.add_argument("--documents-dir", help="Folder with .json documents (default: backend/knowledge)")
     parser.add_argument("--recreate", action="store_true", help="Recreate the collection first")
     parser.add_argument("--collection", help="Override QDRANT_COLLECTION")
     parser.add_argument("--url", help="Override QDRANT_URL")
@@ -132,9 +80,7 @@ async def main() -> None:
         settings.qdrant_collection = args.collection
     if args.url:
         settings.qdrant_url = args.url
-    documents = list(CURATED_DOCUMENTS)
-    if args.documents_dir:
-        documents.extend(load_documents(args.documents_dir))
+    documents = load_knowledge_documents(args.documents_dir)
     count = await ingest(settings, documents, recreate=args.recreate)
     logger.info("knowledge_base_seeded", extra={"documents": len(documents), "chunks": count})
 
