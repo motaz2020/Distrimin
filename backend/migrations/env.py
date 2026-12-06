@@ -16,6 +16,7 @@ from app.auth import models as auth_models  # noqa: F401 - register tables
 from app.business import models as business_models  # noqa: F401
 from app.chat import models as chat_models  # noqa: F401
 from app.approvals import models as approval_models  # noqa: F401
+from app.memory import models as memory_models  # noqa: F401
 
 config = context.config
 if config.config_file_name is not None:
