@@ -108,6 +108,12 @@ def _state_intent(state: OrchestratorState) -> list[str]:
     ]
     if not detected:
         return [AgentSlug.RETAILER.value]
+    # A request that matches a deterministic agent must not also start the LLM
+    # Retailer Agent ("routes for today's orders", "pricing for all products").
+    deterministic = [slug for slug in detected if slug != AgentSlug.RETAILER.value]
+    role = (state.get("principal") or {}).get("role")
+    if deterministic and role in {RoleName.MANAGER.value, RoleName.SALES_REP.value}:
+        detected = deterministic
     if AgentSlug.INVENTORY.value in detected and AgentSlug.FORECASTING.value not in detected:
         # Inventory recommendations are derived from a forecast.
         detected.insert(0, AgentSlug.FORECASTING.value)
