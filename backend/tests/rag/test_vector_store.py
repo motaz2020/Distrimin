@@ -134,3 +134,73 @@ async def test_qdrant_filters_documents_by_visibility_and_retailer(
         category=DocumentCategory.POLICY,
     )
     assert {chunk.document_id for chunk in category_results} == {"public-doc"}
+
+
+def _store(embeddings: EmbeddingProvider) -> tuple[QdrantClient, QdrantVectorStore]:
+    client = QdrantClient(":memory:")
+    return client, QdrantVectorStore(client, "test_knowledge", embeddings)
+
+
+def _chunks(document: Document, size: int = 900) -> list:
+    return chunk_document(document, chunk_size=size, overlap=0)
+
+
+@pytest.mark.asyncio
+async def test_sales_rep_cannot_see_internal_documents(embeddings: EmbeddingProvider) -> None:
+    _, store = _store(embeddings)
+    public = Document(id="public-doc", title="Public", text="publicreturns alpha beta")
+    internal = Document(
+        id="internal-doc",
+        title="Internal",
+        text="internalescalation gamma delta",
+        visibility=DocumentVisibility.INTERNAL,
+    )
+    await store.upsert_chunks(_chunks(public) + _chunks(internal))
+
+    rep = _principal(RoleName.SALES_REP, assigned={uuid.uuid4()})
+    rep_ids = {c.document_id for c in await store.search("internalescalation gamma", rep, top_k=10)}
+    assert "internal-doc" not in rep_ids
+    assert "public-doc" in rep_ids
+
+    manager_ids = {
+        c.document_id
+        for c in await store.search("internalescalation gamma", _principal(RoleName.MANAGER), top_k=10)
+    }
+    assert "internal-doc" in manager_ids
+
+
+@pytest.mark.asyncio
+async def test_reingesting_a_changed_document_removes_its_old_chunks(
+    embeddings: EmbeddingProvider,
+) -> None:
+    client, store = _store(embeddings)
+    old_text = " ".join(f"oldsentence{index} stays here." for index in range(12))
+    old_doc = Document(id="policy", title="Policy", text=old_text)
+    other = Document(id="other", title="Other", text="untouched content stays")
+    old_chunks = _chunks(old_doc, size=80)
+    assert len(old_chunks) > 2
+    await store.upsert_chunks(old_chunks + _chunks(other))
+    assert client.count("test_knowledge", exact=True).count == len(old_chunks) + 1
+
+    new_doc = Document(id="policy", title="Policy", text="brandnewtext only")
+    new_chunks = _chunks(new_doc, size=80)
+    await store.upsert_chunks(new_chunks)
+
+    assert client.count("test_knowledge", exact=True).count == len(new_chunks) + 1
+    manager = _principal(RoleName.MANAGER)
+    texts = " ".join(c.text for c in await store.search("oldsentence3", manager, top_k=50))
+    assert "oldsentence" not in texts
+    assert "brandnewtext" in texts
+    assert "untouched content" in texts
+
+
+@pytest.mark.asyncio
+async def test_reingesting_the_same_document_does_not_change_the_count(
+    embeddings: EmbeddingProvider,
+) -> None:
+    client, store = _store(embeddings)
+    doc = Document(id="policy", title="Policy", text=" ".join(f"sentence{i} here." for i in range(12)))
+    chunks = _chunks(doc, size=80)
+    await store.upsert_chunks(chunks)
+    await store.upsert_chunks(chunks)
+    assert client.count("test_knowledge", exact=True).count == len(chunks)

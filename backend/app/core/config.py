@@ -64,6 +64,8 @@ class Settings(BaseSettings):
     rag_chunk_size: int = 900
     rag_chunk_overlap: int = 150
     rag_top_k: int = 5
+    memory_window_messages: int = 6
+    memory_window_max_chars: int = 3000
 
     jwt_secret_key: str = DEFAULT_JWT_SECRET
     jwt_algorithm: str = "HS256"
@@ -123,6 +125,10 @@ class Settings(BaseSettings):
             raise ValueError("LLM_TIMEOUT_SECONDS must be positive and LLM_MAX_RETRIES non-negative")
         if self.rag_chunk_size < 50 or self.rag_top_k < 1:
             raise ValueError("RAG_CHUNK_SIZE must be >= 50 and RAG_TOP_K must be positive")
+        if not 0 <= self.memory_window_messages <= 50:
+            raise ValueError("MEMORY_WINDOW_MESSAGES must be between 0 and 50")
+        if not 0 <= self.memory_window_max_chars <= 20_000:
+            raise ValueError("MEMORY_WINDOW_MAX_CHARS must be between 0 and 20000")
         positive_rules = {
             "forecast_horizon_days": self.forecast_horizon_days,
             "forecast_min_history_days": self.forecast_min_history_days,

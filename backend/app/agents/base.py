@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from abc import ABC, abstractmethod
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -19,6 +20,13 @@ class Citation(BaseModel):
     score: float | None = None
 
 
+class HistoryMessage(BaseModel):
+    """One earlier chat turn given to an agent as short-term memory."""
+
+    role: Literal["user", "assistant"]
+    content: str
+
+
 class AgentRequest(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -28,6 +36,8 @@ class AgentRequest(BaseModel):
     conversation_id: uuid.UUID | None = None
     execution_id: uuid.UUID | None = None
     metadata: dict[str, str] = Field(default_factory=dict)
+    # Earlier turns of the same conversation, oldest first; empty means no memory.
+    history: list[HistoryMessage] = Field(default_factory=list)
 
 
 class AgentResult(BaseModel):

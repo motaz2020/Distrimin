@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agents.base import HistoryMessage
 from app.approvals.models import (
     AgentExecution,
     ApprovalRequest,
@@ -36,6 +37,10 @@ TERMINAL_BY_EVENT = {
     ExecutionEventType.ERROR: ExecutionStatus.FAILED,
     ExecutionEventType.APPROVAL_REQUIRED: ExecutionStatus.AWAITING_APPROVAL,
 }
+
+# Short-term memory: each earlier message is cut to this many characters.
+HISTORY_MESSAGE_MAX_CHARS = 800
+HISTORY_ROLES = (MessageRole.USER.value, MessageRole.ASSISTANT.value)
 
 
 class ChatService:
@@ -212,6 +217,46 @@ class ChatService:
             .offset(offset)
         )
         return list(rows.all())
+
+    async def recent_history(
+        self,
+        conversation_id: uuid.UUID,
+        principal: Principal,
+        *,
+        current_message_id: uuid.UUID,
+        max_messages: int,
+        max_chars: int,
+    ) -> list[HistoryMessage]:
+        """Bounded user/assistant turns before the current message, oldest first."""
+        # Ownership is checked before any message is read.
+        await self._owned_conversation(conversation_id, principal)
+        if max_messages <= 0 or max_chars <= 0:
+            return []
+        current = await self.session.get(Message, current_message_id)
+        if current is None or current.conversation_id != conversation_id:
+            raise ResourceNotFoundError("Message not found")
+        rows = await self.session.scalars(
+            select(Message)
+            .where(
+                Message.conversation_id == conversation_id,
+                Message.role.in_(HISTORY_ROLES),
+                Message.id != current.id,
+                Message.created_at <= current.created_at,
+            )
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .limit(max_messages)
+        )
+        history = [
+            HistoryMessage(
+                role=row.role,  # type: ignore[arg-type]
+                content=row.content[:HISTORY_MESSAGE_MAX_CHARS],
+            )
+            for row in reversed(rows.all())
+        ]
+        # Drop the oldest turns until the whole window fits the character budget.
+        while history and sum(len(item.content) for item in history) > max_chars:
+            history.pop(0)
+        return history
 
     async def _next_sequence(self, execution_id: uuid.UUID) -> int:
         last = await self.session.scalar(
