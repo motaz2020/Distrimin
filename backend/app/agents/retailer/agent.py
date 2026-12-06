@@ -67,6 +67,11 @@ class RetailerAgent(BaseAgent):
         tool_map: dict[str, BaseTool] = {tool.name: tool for tool in tools}
         messages: list[LLMMessage] = [
             LLMMessage(role="system", content=SYSTEM_PROMPT),
+            # Earlier turns of this conversation (empty when there is no memory).
+            *(
+                LLMMessage(role=item.role, content=item.content)  # type: ignore[arg-type]
+                for item in request.history
+            ),
             LLMMessage(role="user", content=self._user_prompt(request.question, chunks)),
         ]
         tool_outputs: dict[str, object] = {}

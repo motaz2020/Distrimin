@@ -13,9 +13,9 @@ from langgraph.types import interrupt
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agents.base import AgentRequest, AgentResult
+from app.agents.base import AgentRequest, AgentResult, HistoryMessage
 from app.approvals.enums import ApprovalStatus, OperationType
-from app.approvals.models import ApprovalRequest, AuditLog
+from app.approvals.models import AgentExecution, ApprovalRequest, AuditLog
 from app.approvals.service import ApprovalService
 from app.auth.dependencies import Principal
 from app.auth.enums import RoleName
@@ -169,6 +169,26 @@ async def route_request(
     return {"intent": intent}
 
 
+async def _load_history(
+    session: AsyncSession,
+    deps: OrchestrationDependencies,
+    principal: Principal,
+    conversation_id: uuid.UUID,
+    execution_id: uuid.UUID,
+) -> list[HistoryMessage]:
+    """Short-term memory for the Retailer Agent; ownership is checked first."""
+    execution = await session.get(AgentExecution, execution_id)
+    if execution is None or execution.conversation_id != conversation_id:
+        raise ValidationError("Execution does not belong to this conversation")
+    return await ChatService(session, deps.event_bus).recent_history(
+        conversation_id,
+        principal,
+        current_message_id=execution.message_id,
+        max_messages=deps.settings.memory_window_messages,
+        max_chars=deps.settings.memory_window_max_chars,
+    )
+
+
 @observed(name="orchestrator.agents", as_type="agent")
 async def run_agents(
     state: OrchestratorState, *, deps: OrchestrationDependencies
@@ -177,12 +197,18 @@ async def run_agents(
     results: list[dict[str, Any]] = []
     errors: list[str] = list(state.get("errors", []))
     execution_id = uuid.UUID(state["execution_id"])
+    conversation_id = uuid.UUID(state["conversation_id"])
 
     for slug_value in state.get("intent", []):
         started = time.perf_counter()
         try:
             slug = AgentSlug(slug_value)
             async with deps.session_factory() as session:
+                history: list[HistoryMessage] = []
+                if slug == AgentSlug.RETAILER:
+                    history = await _load_history(
+                        session, deps, request_principal, conversation_id, execution_id
+                    )
                 agent = deps.agent_factory(slug, session)
                 if hasattr(agent, "__await__"):
                     agent = await agent  # type: ignore[misc]
@@ -191,9 +217,10 @@ async def run_agents(
                         question=state["user_message"],
                         principal=request_principal,
                         mode=state["mode"],
-                        conversation_id=uuid.UUID(state["conversation_id"]),
+                        conversation_id=conversation_id,
                         execution_id=execution_id,
                         metadata=dict(state.get("metadata", {})),
+                        history=history,
                     )
                 )
                 payload = result.model_dump(mode="json")
