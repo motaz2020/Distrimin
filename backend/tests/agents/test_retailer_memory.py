@@ -226,10 +226,16 @@ async def test_current_message_is_not_repeated(session: AsyncSession, seeded) ->
     ]
 
     # The LLM sees the history once and the current question exactly once.
-    provider = ScriptedProvider([LLMResponse(content="Damaged goods are replaced.")])
+    # First scripted answer is the standalone-question rewrite; the second is the answer.
+    provider = ScriptedProvider(
+        [
+            LLMResponse(content="What is the returns policy for damaged goods?"),
+            LLMResponse(content="Damaged goods are replaced."),
+        ]
+    )
     agent = RetailerAgent(session, provider, EmptyStore(), Settings(_env_file=None))  # type: ignore[arg-type]
     await agent.run(seen[0])
-    sent = provider.calls[0]
+    sent = provider.calls[1]
     assert [message.role for message in sent] == ["system", "user", "assistant", "user"]
     assert sum(question in message.content for message in sent) == 1
 

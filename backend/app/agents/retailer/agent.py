@@ -24,6 +24,12 @@ logger = get_logger(__name__)
 
 MAX_TOOL_ROUNDS = 4
 MAX_TOOL_CALLS_PER_ROUND = 4
+MAX_REWRITE_CHARS = 300
+
+REWRITE_PROMPT = """Rewrite the user's latest question as one standalone question.
+Use the conversation only to resolve words like "it", "that one" or "the same".
+Keep the same language as the latest question. Do not answer it.
+Output only the rewritten question on a single line."""
 
 SYSTEM_PROMPT = """You are the DistriMin retailer assistant.
 Answer accurately in the same language as the question (Arabic or English).
@@ -58,8 +64,10 @@ class RetailerAgent(BaseAgent):
         if not self.provider.capabilities.tool_calling:
             raise AgentError("RetailerAgent requires an LLM with tool-calling support")
 
+        # The rewritten question is used only for retrieval; the answer prompt below
+        # still uses the original question. The permission filter is unchanged.
         chunks = await self.store.search(
-            request.question,
+            await self._search_query(request),
             request.principal,
             top_k=self.settings.rag_top_k,
         )
@@ -120,6 +128,45 @@ class RetailerAgent(BaseAgent):
         if final.tool_calls:
             raise AgentError("RetailerAgent failed to produce a final answer")
         return self._result(request, final.content, chunks, tool_outputs)
+
+    async def _search_query(self, request: AgentRequest) -> str:
+        """Standalone version of a follow-up question, or the original on any doubt."""
+        if not request.history:
+            return request.question
+        transcript = "\n".join(
+            f"{item.role}: {item.content}" for item in request.history
+        )
+        try:
+            response = await self.provider.invoke(
+                [
+                    LLMMessage(role="system", content=REWRITE_PROMPT),
+                    LLMMessage(
+                        role="user",
+                        content=(
+                            f"Conversation:\n{transcript}\n\n"
+                            f"Latest question: {request.question}"
+                        ),
+                    ),
+                ]
+            )
+        except Exception as exc:  # noqa: BLE001 - rewrite is optional; fall back safely
+            logger.warning(
+                "retailer_query_rewrite_failed", extra={"reason": type(exc).__name__}
+            )
+            return request.question
+        rewritten = (response.content or "").strip()
+        if response.tool_calls:
+            reason = "tool_calls"
+        elif not rewritten:
+            reason = "empty"
+        elif "\n" in rewritten or "\r" in rewritten:
+            reason = "multiple_lines"
+        elif len(rewritten) > MAX_REWRITE_CHARS:
+            reason = "too_long"
+        else:
+            return rewritten
+        logger.warning("retailer_query_rewrite_rejected", extra={"reason": reason})
+        return request.question
 
     async def _execute_tool(
         self,
