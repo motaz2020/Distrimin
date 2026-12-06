@@ -8,7 +8,16 @@ from dataclasses import dataclass
 from typing import Any
 
 from qdrant_client import QdrantClient
-from qdrant_client.models import Distance, FieldCondition, Filter, MatchValue, PointStruct, VectorParams
+from qdrant_client.models import (
+    Distance,
+    FieldCondition,
+    Filter,
+    FilterSelector,
+    HasIdCondition,
+    MatchValue,
+    PointStruct,
+    VectorParams,
+)
 
 from app.auth.dependencies import Principal
 from app.core.errors import DependencyUnavailableError, ValidationError
@@ -65,7 +74,7 @@ class QdrantVectorStore:
                     vectors_config=VectorParams(size=size, distance=Distance.COSINE),
                 )
                 logger.info("qdrant_collection_created", extra={"collection": self.collection_name, "size": size})
-            for key in ("visibility", "retailer_id", "document_category"):
+            for key in ("visibility", "retailer_id", "document_category", "document_id"):
                 try:
                     self.client.create_payload_index(
                         collection_name=self.collection_name,
@@ -93,6 +102,19 @@ class QdrantVectorStore:
             )
         except Exception as exc:
             raise DependencyUnavailableError(f"Qdrant collection recreation failed: {exc}") from exc
+
+    def _delete_stale_chunks_sync(self, keep_ids_by_document: dict[str, list[str]]) -> None:
+        for document_id, keep_ids in keep_ids_by_document.items():
+            self.client.delete(
+                collection_name=self.collection_name,
+                points_selector=FilterSelector(
+                    filter=Filter(
+                        must=[FieldCondition(key="document_id", match=MatchValue(value=document_id))],
+                        must_not=[HasIdCondition(has_id=keep_ids)],
+                    )
+                ),
+                wait=True,
+            )
 
     async def upsert_chunks(self, chunks: list[Chunk]) -> int:
         if not chunks:
@@ -128,6 +150,16 @@ class QdrantVectorStore:
                 )
             except Exception as exc:
                 raise DependencyUnavailableError(f"Qdrant upsert failed: {exc}") from exc
+
+        # An edited document gets new chunk ids, so delete the old chunks of the same
+        # document that were not part of this upsert (otherwise old text stays searchable).
+        keep_ids: dict[str, list[str]] = {}
+        for chunk in chunks:
+            keep_ids.setdefault(chunk.document_id, []).append(_uuid(chunk.id))
+        try:
+            await asyncio.to_thread(self._delete_stale_chunks_sync, keep_ids)
+        except Exception as exc:
+            raise DependencyUnavailableError(f"Qdrant stale chunk cleanup failed: {exc}") from exc
         logger.info("qdrant_chunks_upserted", extra={"collection": self.collection_name, "count": len(points)})
         return len(points)
 
@@ -137,7 +169,8 @@ class QdrantVectorStore:
         conditions: list[Any] = [
             FieldCondition(key="visibility", match=MatchValue(value="public"))
         ]
-        if principal.is_manager or principal.is_sales_rep:
+        # Internal documents are for managers only (sales reps and retailers never see them).
+        if principal.is_manager:
             conditions.append(
                 FieldCondition(key="visibility", match=MatchValue(value="internal"))
             )
