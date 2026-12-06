@@ -160,8 +160,12 @@ class RetailerAgent(BaseAgent):
                 ]
             )
         except Exception as exc:  # noqa: BLE001 - rewrite is optional; fall back safely
+            # exc_info records the exception type, message and traceback so the real
+            # cause is visible. The question and history are never logged.
             logger.warning(
-                "retailer_query_rewrite_failed", extra={"reason": type(exc).__name__}
+                "retailer_query_rewrite_failed",
+                extra={"reason": type(exc).__name__},
+                exc_info=exc,
             )
             return request.question
         rewritten = (response.content or "").strip()
