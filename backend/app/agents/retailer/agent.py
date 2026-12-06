@@ -16,7 +16,7 @@ from app.core.config import Settings, get_settings
 from app.core.errors import AgentError, ValidationError
 from app.core.logging import get_logger
 from app.db.session import get_session
-from app.llm import LLMMessage, LLMProvider, get_llm_provider
+from app.llm import LLMMessage, LLMProvider, LLMToolCall, get_llm_provider
 from app.rag.dependencies import get_vector_store
 from app.rag.vector_store import QdrantVectorStore, RetrievedChunk
 
@@ -100,7 +100,12 @@ class RetailerAgent(BaseAgent):
             if not response.tool_calls:
                 return self._result(request, response.content, chunks, tool_outputs)
 
-            call_batch = response.tool_calls[:MAX_TOOL_CALLS_PER_ROUND]
+            # Give every call a stable id so the assistant turn and its tool
+            # results always match (Groq links them by id and function name).
+            call_batch = [
+                LLMToolCall(id=call.id or call.name, name=call.name, args=call.args)
+                for call in response.tool_calls[:MAX_TOOL_CALLS_PER_ROUND]
+            ]
             tool_call_count += len(call_batch)
             if tool_call_count > MAX_TOOL_ROUNDS * MAX_TOOL_CALLS_PER_ROUND:
                 raise AgentError("RetailerAgent exceeded the allowed tool-call budget")
@@ -108,6 +113,7 @@ class RetailerAgent(BaseAgent):
                 LLMMessage(
                     role="assistant",
                     content=response.content or "Using the available business tools.",
+                    tool_calls=tuple(call_batch),
                 )
             )
             for call in call_batch:
