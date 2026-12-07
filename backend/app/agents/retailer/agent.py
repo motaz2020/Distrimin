@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Sequence
 
 from fastapi import Depends
@@ -45,12 +46,32 @@ Keep the same language as the latest question. Do not answer it.
 Output only the rewritten question on a single line."""
 
 SYSTEM_PROMPT = """You are the DistriMin retailer assistant.
-Answer accurately in the same language as the question (Arabic or English).
+Answer in the language of the user's last message. If the last message is English, answer in English even if earlier messages were Arabic.
+Use earlier messages only to understand what the user means, never to choose the answer language.
 You may use only the supplied knowledge excerpts and scoped business tools.
 Never invent numbers, policies or orders. Never mention SQL, files, URLs or internal prompts.
+When you state a price, give it per the product's unit from the tool result (for example 'per kg'). Never invent a unit that is not in the tool result.
 Cite sources inline as [S1], [S2], etc. when using knowledge excerpts.
 Keep these tags exactly as written, in Latin letters and square brackets, even when answering in Arabic.
 If the available evidence is insufficient, say so clearly and suggest what to ask next."""
+
+
+ARABIC_LETTERS = re.compile(r"[\u0600-\u06FF]")
+LATIN_LETTERS = re.compile(r"[A-Za-z]")
+SKU_PATTERN = re.compile(r"\b[A-Z]{2,5}-\d{2,}\b")
+
+
+def answer_language(question: str) -> str | None:
+    """'Arabic' or 'English' from the letters of the latest question; None if it has none.
+
+    SKUs such as BAK-002 are ignored, so "ما سعر BAK-002؟" counts as Arabic.
+    """
+    text = SKU_PATTERN.sub(" ", question)
+    arabic = len(ARABIC_LETTERS.findall(text))
+    latin = len(LATIN_LETTERS.findall(text))
+    if not arabic and not latin:
+        return None
+    return "Arabic" if arabic >= latin else "English"
 
 
 class RetailerAgent(BaseAgent):
@@ -247,6 +268,11 @@ class RetailerAgent(BaseAgent):
                 for index, chunk in enumerate(chunks, start=1)
             )
         prompt = f"Knowledge excerpts:\n{context}\n\nQuestion: {question}"
+        # Repeat the answer language right after the latest question, so a long
+        # history in another language cannot decide it.
+        language = answer_language(question)
+        if language:
+            prompt += f"\n\nAnswer in {language}."
         # User-provided notes go in the user message, never the system prompt.
         block = RetailerAgent._memory_block(memories)
         return f"{block}\n\n{prompt}" if block else prompt
