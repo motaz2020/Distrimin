@@ -11,7 +11,8 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Sequence
-from datetime import date, timedelta
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from langchain_core.tools import BaseTool, StructuredTool
@@ -19,14 +20,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.dependencies import Principal
 from app.business.enums import OrderStatus
-from app.business.models import Product, SalesTransaction
+from app.business.models import Product
 from app.business.service import BusinessService
 from app.core.errors import ValidationError
 from app.core.logging import get_logger
+from app.db.base import ensure_aware
 
 logger = get_logger(__name__)
 
 MAX_TOOL_ROWS = 25
+MAX_ORDERS_SCANNED = 1_000
 
 
 def _payload(value: object) -> str:
@@ -56,16 +59,14 @@ def _product_dict(product: Product) -> dict[str, object]:
     }
 
 
-def _sale_dict(sale: SalesTransaction) -> dict[str, object]:
-    return {
-        "id": str(sale.id),
-        "product_id": str(sale.product_id),
-        "retailer_id": str(sale.retailer_id),
-        "quantity": int(sale.quantity),
-        "amount": str(sale.amount),
-        "sold_on": str(sale.sold_on),
-        "channel": sale.channel,
-    }
+@dataclass
+class _ProductStats:
+    """Running totals for one product while ranking purchase history."""
+
+    order_ids: set[uuid.UUID] = field(default_factory=set)
+    units: int = 0
+    value: Decimal = Decimal("0")
+    last_ordered_at: datetime | None = None
 
 
 def _find_products(products: Sequence[Product], name: str | None, sku: str | None) -> list[Product]:
@@ -95,38 +96,75 @@ def build_retailer_tools(session: AsyncSession, principal: Principal) -> list[Ba
 
     async def lookup_purchase_history(
         product_name: str | None = None,
-        days: int = 90,
+        days: int | None = None,
         retailer_id: str | None = None,
+        limit: int = 10,
     ) -> str:
-        """Summarize scoped purchase history for the authenticated retailer."""
-        if days < 1 or days > 3_650:
+        """Rank the products ordered most often, from the caller's own order lines."""
+        if days is not None and (days < 1 or days > 3_650):
             raise ValidationError("days must be between 1 and 3650")
+        if limit < 1 or limit > MAX_TOOL_ROWS:
+            raise ValidationError(f"limit must be between 1 and {MAX_TOOL_ROWS}")
         scoped_id = _parse_retailer_id(principal, retailer_id)
-        product_ids: set[uuid.UUID] | None = None
-        if product_name:
-            matches = _find_products(await service.products(limit=500), product_name, None)
-            product_ids = {product.id for product in matches}
-            if not product_ids:
-                return _payload({"count": 0, "sales": [], "message": "No matching product found"})
-        sales = list(
-            await service.sales(
-                principal,
-                retailer_id=scoped_id,
-                from_date=date.today() - timedelta(days=days),
-                limit=5_000,
-            )
+        # Scoped by the service: a retailer only ever sees their own orders.
+        orders = list(
+            await service.orders(principal, retailer_id=scoped_id, limit=MAX_ORDERS_SCANNED)
         )
-        if product_ids is not None:
-            sales = [sale for sale in sales if sale.product_id in product_ids]
-        rows = [_sale_dict(sale) for sale in sales[-MAX_TOOL_ROWS:]]
+        # No "from today" window unless the user asked for a recent period.
+        if days is not None:
+            cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+            orders = [order for order in orders if ensure_aware(order.ordered_at) >= cutoff]
+        ordered_at = {order.id: ensure_aware(order.ordered_at) for order in orders}
+        items = await service.order_items_for_orders(principal, set(ordered_at))
+
+        catalog = {product.id: product for product in await service.products(limit=500)}
+        wanted: set[uuid.UUID] | None = None
+        if product_name:
+            wanted = {p.id for p in _find_products(list(catalog.values()), product_name, None)}
+            if not wanted:
+                return _payload(
+                    {"window_days": days, "products": [], "message": "No matching product found"}
+                )
+
+        stats: dict[uuid.UUID, _ProductStats] = {}
+        for item in items:
+            if wanted is not None and item.product_id not in wanted:
+                continue
+            entry = stats.setdefault(item.product_id, _ProductStats())
+            entry.order_ids.add(item.order_id)
+            entry.units += int(item.quantity)
+            entry.value += Decimal(str(item.line_total))
+            when = ordered_at[item.order_id]
+            if entry.last_ordered_at is None or when > entry.last_ordered_at:
+                entry.last_ordered_at = when
+
+        def sku_of(product_id: uuid.UUID) -> str:
+            product = catalog.get(product_id)
+            return product.sku if product is not None else ""
+
+        # Most orders first, then most units, then SKU so the order is stable.
+        ranked = sorted(
+            stats.items(),
+            key=lambda pair: (-len(pair[1].order_ids), -pair[1].units, sku_of(pair[0])),
+        )
+        rows = [
+            {
+                "product_id": str(product_id),
+                "sku": sku_of(product_id),
+                "name": catalog[product_id].name if product_id in catalog else "",
+                "times_ordered": len(entry.order_ids),
+                "total_units": entry.units,
+                "total_value": str(entry.value),
+                "last_ordered_at": str(entry.last_ordered_at),
+            }
+            for product_id, entry in ranked[:limit]
+        ]
         return _payload(
             {
-                "count": len(sales),
-                "returned": len(rows),
                 "window_days": days,
-                "total_units": sum(int(sale.quantity) for sale in sales),
-                "total_value": str(sum(Decimal(str(sale.amount)) for sale in sales)),
-                "sales": rows,
+                "orders_considered": len(orders),
+                "products_found": len(stats),
+                "products": rows,
             }
         )
 
@@ -168,7 +206,11 @@ def build_retailer_tools(session: AsyncSession, principal: Principal) -> list[Ba
         StructuredTool.from_function(
             coroutine=lookup_purchase_history,
             name="lookup_purchase_history",
-            description="Summarize purchase history for the authenticated retailer or assigned retailers.",
+            description=(
+                "Rank the products the authenticated retailer (or assigned retailers) "
+                "ordered most often, from their order lines. Leave days empty unless "
+                "the user asks about a recent period."
+            ),
         ),
         StructuredTool.from_function(
             coroutine=lookup_orders,

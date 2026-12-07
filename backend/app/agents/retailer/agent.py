@@ -123,6 +123,8 @@ class RetailerAgent(BaseAgent):
                 )
             )
             for call in call_batch:
+                # Tool name only: never the arguments or the user's text.
+                logger.info("retailer_tool_called", extra={"tool": call.name})
                 tool_output = await self._execute_tool(tool_map, call.name, call.args)
                 tool_outputs[call.id or call.name] = {
                     "tool": call.name,
