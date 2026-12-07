@@ -14,6 +14,11 @@ import {
   readableError,
 } from "@/lib/approvalFlow";
 import { rowsOf } from "@/lib/format";
+import {
+  conversationToReopen,
+  readRememberedConversation,
+  rememberConversation,
+} from "@/lib/lastConversation";
 import { normalizeRole } from "@/lib/roles";
 import { expireSession, readToken, readUser } from "@/lib/session";
 import { pollExecution, streamAndRunExecution } from "@/lib/sse";
@@ -100,7 +105,9 @@ export default function ChatPage() {
 
   const refreshConversations = useCallback(async (currentToken) => {
     const data = await api.conversations(currentToken);
-    setConversations(data.items || []);
+    const items = data.items || [];
+    setConversations(items);
+    return items;
   }, []);
 
   const refreshMessages = useCallback(async (currentToken, id) => {
@@ -189,10 +196,18 @@ export default function ChatPage() {
     setToken(current);
     setIsManager(currentUserIsManager());
     setDebug(new URLSearchParams(window.location.search).get("debug") === "1");
-    refreshConversations(current).catch((err) => {
-      const text = describeError(err, "Could not load your conversations.");
-      if (text) setError(text);
-    });
+    refreshConversations(current)
+      .then((items) => {
+        // After F5: reopen the last conversation of this same user, if still listed
+        // and if the user has not already clicked one.
+        const id = conversationToReopen(readRememberedConversation(), readUser()?.id, items);
+        if (id && activeConversation.current === null) openConversation(id, current);
+      })
+      .catch((err) => {
+        const text = describeError(err, "Could not load your conversations.");
+        if (text) setError(text);
+      });
+    // openConversation is a plain function; this effect only runs on page load.
   }, [guard, refreshConversations, describeError]);
 
   function resetConversationState(id) {
@@ -208,13 +223,14 @@ export default function ChatPage() {
     setDecisionNote(null);
   }
 
-  async function openConversation(id) {
-    if (!token) return;
+  async function openConversation(id, currentToken = token) {
+    if (!currentToken) return;
     resetConversationState(id);
+    rememberConversation(readUser()?.id, id);
     try {
-      await refreshMessages(token, id);
+      await refreshMessages(currentToken, id);
       if (activeConversation.current !== id) return;
-      await checkConversation(token, id);
+      await checkConversation(currentToken, id);
     } catch (err) {
       const text = describeError(err, "Could not load this conversation.");
       if (text && activeConversation.current === id) setError(text);
@@ -231,6 +247,7 @@ export default function ChatPage() {
         agent_slug: mode === "direct" ? agent : null,
       });
       resetConversationState(created.id);
+      rememberConversation(readUser()?.id, created.id);
       setMessages([]);
       setTitle("");
       await refreshConversations(token);
