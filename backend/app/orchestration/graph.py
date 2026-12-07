@@ -32,6 +32,7 @@ from app.chat.models import Message
 from app.chat.service import ChatService
 from app.core.errors import ValidationError
 from app.core.logging import get_logger
+from app.memory.service import MemoryService, parse_remember_command
 from app.observability.langfuse import observed
 from app.observability.metrics import AGENT_DURATION, AGENT_FAILURES
 from app.orchestration.actions import ActionExecutor
@@ -93,6 +94,10 @@ KEYWORDS: dict[AgentSlug, tuple[str, ...]] = {
 
 
 def _state_intent(state: OrchestratorState) -> list[str]:
+    # "remember that ..." goes only to the Retailer Agent, even in direct mode, so
+    # words inside the fact (e.g. "deliveries") never start a business agent.
+    if parse_remember_command(state.get("user_message", "")) is not None:
+        return [AgentSlug.RETAILER.value]
     if state.get("mode") == ChatMode.DIRECT.value and state.get("selected_agent"):
         return [str(state["selected_agent"])]
     text = state.get("user_message", "").lower()
@@ -103,6 +108,12 @@ def _state_intent(state: OrchestratorState) -> list[str]:
     ]
     if not detected:
         return [AgentSlug.RETAILER.value]
+    # A request that matches a deterministic agent must not also start the LLM
+    # Retailer Agent ("routes for today's orders", "pricing for all products").
+    deterministic = [slug for slug in detected if slug != AgentSlug.RETAILER.value]
+    role = (state.get("principal") or {}).get("role")
+    if deterministic and role in {RoleName.MANAGER.value, RoleName.SALES_REP.value}:
+        detected = deterministic
     if AgentSlug.INVENTORY.value in detected and AgentSlug.FORECASTING.value not in detected:
         # Inventory recommendations are derived from a forecast.
         detected.insert(0, AgentSlug.FORECASTING.value)
@@ -205,9 +216,14 @@ async def run_agents(
             slug = AgentSlug(slug_value)
             async with deps.session_factory() as session:
                 history: list[HistoryMessage] = []
+                memories: list[str] = []
                 if slug == AgentSlug.RETAILER:
                     history = await _load_history(
                         session, deps, request_principal, conversation_id, execution_id
+                    )
+                    # Scoped to the requesting user's id; never another user's facts.
+                    memories = await MemoryService(session).recent_for_prompt(
+                        request_principal
                     )
                 agent = deps.agent_factory(slug, session)
                 if hasattr(agent, "__await__"):
@@ -221,6 +237,7 @@ async def run_agents(
                         execution_id=execution_id,
                         metadata=dict(state.get("metadata", {})),
                         history=history,
+                        memories=memories,
                     )
                 )
                 payload = result.model_dump(mode="json")

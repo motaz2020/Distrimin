@@ -38,6 +38,8 @@ class AgentRequest(BaseModel):
     metadata: dict[str, str] = Field(default_factory=dict)
     # Earlier turns of the same conversation, oldest first; empty means no memory.
     history: list[HistoryMessage] = Field(default_factory=list)
+    # Long-term facts of the requesting user only, newest first; empty means none.
+    memories: list[str] = Field(default_factory=list)
 
 
 class AgentResult(BaseModel):

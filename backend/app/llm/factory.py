@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from functools import lru_cache
+import asyncio
+import weakref
 
 from langchain_groq import ChatGroq
 from langchain_openai import ChatOpenAI
@@ -84,7 +85,27 @@ def build_llm_provider(settings: Settings | None = None) -> LLMProvider:
     )
 
 
-@lru_cache
+# The chat model's async HTTP client keeps pooled connections that belong to the
+# event loop that opened them. Celery runs every task in a new event loop
+# (asyncio.run), so a process-wide cache gives task 2 connections from task 1's
+# closed loop. Cache one provider per running event loop instead.
+_providers_by_loop: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, LLMProvider] = (
+    weakref.WeakKeyDictionary()
+)
+_provider_outside_loop: LLMProvider | None = None
+
+
 def get_llm_provider() -> LLMProvider:
-    """Cached application provider; tests inject their own implementation."""
-    return build_llm_provider()
+    """One cached provider per event loop; tests inject their own implementation."""
+    global _provider_outside_loop
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:  # called from sync code (e.g. a FastAPI sync dependency)
+        if _provider_outside_loop is None:
+            _provider_outside_loop = build_llm_provider()
+        return _provider_outside_loop
+    provider = _providers_by_loop.get(loop)
+    if provider is None:
+        provider = build_llm_provider()
+        _providers_by_loop[loop] = provider
+    return provider

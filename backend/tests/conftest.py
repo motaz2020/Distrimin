@@ -22,6 +22,7 @@ from app.auth.security import hash_password
 from app.approvals import models as approval_models  # noqa: F401
 from app.business import models as business_models  # noqa: F401
 from app.chat import models as chat_models  # noqa: F401
+from app.memory import models as memory_models  # noqa: F401
 from app.db.base import Base
 from app.db.session import get_session
 from app.main import app

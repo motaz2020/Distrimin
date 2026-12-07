@@ -31,6 +31,7 @@ from app.chat.schemas import ConversationCreate, ConversationRename, SendMessage
 from app.core.errors import ResourceNotFoundError, ValidationError
 from app.core.logging import logger
 from app.db.base import utcnow
+from app.memory.service import MemoryService, parse_remember_command
 
 TERMINAL_BY_EVENT = {
     ExecutionEventType.COMPLETED: ExecutionStatus.COMPLETED,
@@ -302,6 +303,18 @@ class ChatService:
             agent_slug.value if isinstance(agent_slug, AgentSlug) else str(agent_slug)
         ) if agent_slug else None
 
+        # Explicit long-term memory, checked only after the ownership check above.
+        # A rejected fact (sensitive, too long, over the limit) fails the request
+        # before anything is stored, so not even the chat message is written.
+        fact = parse_remember_command(content)
+        memory = None
+        if fact is not None:
+            memory, created = await MemoryService(self.session).save(
+                principal, fact, commit=False
+            )
+            if not created:
+                memory = None  # keep the original source of an existing fact
+
         message = Message(
             conversation_id=conversation.id,
             role=MessageRole.USER.value,
@@ -309,6 +322,8 @@ class ChatService:
         )
         self.session.add(message)
         await self.session.flush()
+        if memory is not None:
+            memory.source_message_id = message.id
 
         execution = AgentExecution(
             conversation_id=conversation.id,
