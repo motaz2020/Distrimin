@@ -43,7 +43,12 @@ export default function ApprovalsPage() {
       return;
     }
     try {
-      await api.decideApproval(token, selected.id, approved, reason.trim() || null);
+      await api.decideApproval(
+        token,
+        selected.id,
+        approved ? "approve" : "reject",
+        reason.trim() || null,
+      );
       setSelected(null);
       setReason("");
       await load(token, status);
@@ -67,7 +72,7 @@ export default function ApprovalsPage() {
           </select>
         </div>
         <table>
-          <thead><tr><th>Operation</th><th>Status</th><th>Actions</th><th>Created</th></tr></thead>
+          <thead><tr><th>Operation</th><th>Status</th><th>Actions</th><th>Created</th><th>Review</th></tr></thead>
           <tbody>
             {approvals.map((item) => (
               <tr key={item.id}>
