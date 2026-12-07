@@ -49,6 +49,7 @@ SYSTEM_PROMPT = """You are the DistriMin retailer assistant.
 Answer in the language of the user's last message. If the last message is English, answer in English even if earlier messages were Arabic.
 Use earlier messages only to understand what the user means, never to choose the answer language.
 You may use only the supplied knowledge excerpts and scoped business tools.
+For any question about a product's price, unit, stock or availability, always call lookup_product first. Never say a product was not found unless lookup_product was called and returned nothing.
 Never invent numbers, policies or orders. Never mention SQL, files, URLs or internal prompts.
 When you state a price, give it per the product's unit from the tool result (for example 'per kg'). Never invent a unit that is not in the tool result.
 Cite sources inline as [S1], [S2], etc. when using knowledge excerpts.
@@ -72,6 +73,25 @@ def answer_language(question: str) -> str | None:
     if not arabic and not latin:
         return None
     return "Arabic" if arabic >= latin else "English"
+
+
+# Tool arguments that may be logged. No customer ids (retailer_id) and no free text.
+TOOL_LOG_KEYS = ("sku", "name", "product_name", "status", "days", "limit")
+TOOL_LOG_VALUE_MAX = 60
+
+
+def loggable_tool_args(args: dict[str, object]) -> dict[str, object]:
+    """Known tool arguments only, each text value cut to 60 characters."""
+    safe: dict[str, object] = {}
+    for key in TOOL_LOG_KEYS:
+        value = args.get(key)
+        if value is None:
+            continue
+        if isinstance(value, (bool, int, float)):
+            safe[key] = value
+        else:
+            safe[key] = str(value)[:TOOL_LOG_VALUE_MAX]
+    return safe
 
 
 class RetailerAgent(BaseAgent):
@@ -145,8 +165,16 @@ class RetailerAgent(BaseAgent):
                 )
             )
             for call in call_batch:
-                # Tool name only: never the arguments or the user's text.
-                logger.info("retailer_tool_called", extra={"tool": call.name})
+                # Tool name and known arguments only; never the user's question,
+                # the history or a customer id. In the message text too, because
+                # the Celery worker's log format prints only the message.
+                logged_args = loggable_tool_args(call.args)
+                logger.info(
+                    "retailer_tool_called tool=%s args=%s",
+                    call.name,
+                    json.dumps(logged_args, ensure_ascii=False),
+                    extra={"tool": call.name, "tool_args": logged_args},
+                )
                 tool_output = await self._execute_tool(tool_map, call.name, call.args)
                 tool_outputs[call.id or call.name] = {
                     "tool": call.name,

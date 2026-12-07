@@ -155,7 +155,7 @@ class _EmptyStore:
 
 
 @pytest.mark.asyncio
-async def test_each_tool_call_is_logged_by_name_only(
+async def test_each_tool_call_is_logged_with_name_and_known_args(
     session: AsyncSession, shop, caplog: pytest.LogCaptureFixture
 ) -> None:
     mine, _ = shop
@@ -180,9 +180,15 @@ async def test_each_tool_call_is_logged_by_name_only(
         AgentRequest(question="Which products have I bought most often?", principal=_principal(mine))
     )
 
-    logged = [r for r in caplog.records if r.getMessage() == "retailer_tool_called"]
+    logged = [r for r in caplog.records if str(r.msg).startswith("retailer_tool_called")]
     assert [getattr(r, "tool", None) for r in logged] == ["lookup_purchase_history"]
-    # Only the tool name: never the arguments or the user's text.
+    # The tool name and its known arguments are logged, also in the message text
+    # (the Celery worker prints only the message).
+    assert [getattr(r, "tool_args", None) for r in logged] == [{"product_name": "Croissant"}]
+    assert logged[0].getMessage() == (
+        'retailer_tool_called tool=lookup_purchase_history args={"product_name": "Croissant"}'
+    )
+    # Never the user's question.
     for record in logged:
-        assert "Croissant" not in str(record.__dict__)
         assert "bought most often" not in str(record.__dict__)
+        assert "bought most often" not in record.getMessage()
