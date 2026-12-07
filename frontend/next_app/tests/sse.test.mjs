@@ -263,3 +263,22 @@ test("pollExecution waits for a finished status and reports a timeout", async ()
   assert.equal(stuck.status, "running");
   assert.equal(stuck.timedOut, true);
 });
+
+test("pollExecution stops quickly when its signal is aborted", async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  const started = Date.now();
+  setTimeout(() => controller.abort(), 20);
+  const result = await pollExecution(
+    async () => {
+      calls += 1;
+      return { status: "running" };
+    },
+    "exec-8",
+    { intervalMs: 5000, timeoutMs: 60000, until: new Set(["completed"]), signal: controller.signal },
+  );
+  assert.equal(result.stopped, true);
+  assert.equal(result.timedOut, false);
+  assert.equal(calls, 0);
+  assert.ok(Date.now() - started < 1000);
+});

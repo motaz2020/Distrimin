@@ -46,6 +46,30 @@ export function findPendingApproval(approvals, executionId) {
   return approvals.find((item) => String(item?.execution_id) === String(executionId)) || null;
 }
 
+function wait(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Ask for the pending list a few times and match on execution_id. With a Celery
+ * worker the approval_required event never reaches the chat stream, so this list
+ * is how the card finds its approval. API errors are not caught here.
+ */
+export async function lookupPendingApproval(
+  listPending,
+  executionId,
+  { tries = 5, delayMs = 1000, sleep = wait, isCancelled = () => false } = {},
+) {
+  for (let attempt = 1; attempt <= tries; attempt += 1) {
+    if (attempt > 1) await sleep(delayMs);
+    if (isCancelled()) return null;
+    const found = findPendingApproval(await listPending(), executionId);
+    if (found) return found;
+    if (isCancelled()) return null;
+  }
+  return null;
+}
+
 /** approval_id from an approval_required SSE frame (live or replayed shape). */
 export function approvalIdFromFrame(frame) {
   if (frame?.event !== "approval_required") return null;

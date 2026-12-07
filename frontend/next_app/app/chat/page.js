@@ -9,8 +9,8 @@ import {
   approvalIdFromFrame,
   decisionMessage,
   findAwaitingExecution,
-  findPendingApproval,
   isActiveExecutionConflict,
+  lookupPendingApproval,
   readableError,
 } from "@/lib/approvalFlow";
 import { rowsOf } from "@/lib/format";
@@ -33,6 +33,9 @@ const TERMINAL = new Set(["completed", "failed", "cancelled", "awaiting_approval
 const FINISHED = new Set(["completed", "failed", "cancelled"]);
 const DECISION_POLL_MS = 1000;
 const DECISION_TIMEOUT_MS = 30000;
+// After those 30 s, keep checking quietly and update the chat when it finishes.
+const WATCH_POLL_MS = 2000;
+const WATCH_TIMEOUT_MS = 180000;
 
 function currentUserIsManager() {
   return normalizeRole(readUser()?.role) === "manager";
@@ -54,12 +57,24 @@ export default function ChatPage() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState(null);
-  // { executionId, approval, loading, error } while the conversation waits for a manager.
+  // { executionId, approval, loading, error, notFound } while the conversation waits for a manager.
   const [pending, setPending] = useState(null);
   const [blocked, setBlocked] = useState(false);
   const [decisionNote, setDecisionNote] = useState(null);
   // The conversation on screen, so late answers for another one are ignored.
   const activeConversation = useRef(null);
+  // Stops the background check after a decision when the user leaves the conversation.
+  const watcher = useRef(null);
+  const messagesBox = useRef(null);
+
+  // Keep the newest message (for example the final answer) in view.
+  useEffect(() => {
+    const box = messagesBox.current;
+    if (box) box.scrollTop = box.scrollHeight;
+  }, [messages]);
+
+  // Stop the background check when the page closes.
+  useEffect(() => () => watcher.current?.abort(), []);
 
   /** Readable text for an error, or null when it needs no message. */
   const describeError = useCallback(
@@ -100,18 +115,24 @@ export default function ChatPage() {
     async (currentToken, conversation, executionId, approvalId) => {
       setStatus("awaiting_approval");
       if (!currentUserIsManager()) {
-        setPending({ executionId, approval: null, loading: false, error: "" });
+        setPending({ executionId, approval: null, loading: false, error: "", notFound: false });
         return;
       }
-      setPending({ executionId, approval: null, loading: true, error: "" });
+      setPending({ executionId, approval: null, loading: true, error: "", notFound: false });
       let approval = null;
       let problem = "";
+      let notFound = false;
       try {
         approval = approvalId
           ? await api.approval(currentToken, approvalId)
-          : findPendingApproval(rowsOf(await api.approvals(currentToken, "pending")), executionId);
+          : await lookupPendingApproval(
+              async () => rowsOf(await api.approvals(currentToken, "pending")),
+              executionId,
+              { isCancelled: () => activeConversation.current !== conversation },
+            );
+        if (activeConversation.current !== conversation) return;
         if (!approval) {
-          problem = "This approval request was not found. Open the Approvals page to decide it.";
+          notFound = true;
         } else if (approval.status !== "pending") {
           problem = `This approval request is already ${approval.status}.`;
           approval = null;
@@ -121,7 +142,7 @@ export default function ChatPage() {
         if (problem === null) return;
       }
       if (activeConversation.current !== conversation) return;
-      setPending({ executionId, approval, loading: false, error: problem });
+      setPending({ executionId, approval, loading: false, error: problem, notFound });
     },
     [describeError],
   );
@@ -150,6 +171,8 @@ export default function ChatPage() {
   }, [guard, refreshConversations, describeError]);
 
   function resetConversationState(id) {
+    watcher.current?.abort();
+    watcher.current = null;
     activeConversation.current = id;
     setConversationId(id);
     setError("");
@@ -300,12 +323,54 @@ export default function ChatPage() {
         errorMessage: result.detail?.error_message,
       }),
     );
+    await refreshAfterDecision(conversation);
+    if (result.timedOut) watchUntilFinished(conversation, current.executionId, decision);
+  }
+
+  /** Reload the messages and the History list; the same conversation stays selected. */
+  async function refreshAfterDecision(conversation) {
+    if (!token || activeConversation.current !== conversation) return;
     try {
-      await refreshMessages(token, conversation);
+      await Promise.all([refreshMessages(token, conversation), refreshConversations(token)]);
     } catch (err) {
       const text = describeError(err, "Could not reload the messages.");
       if (text) setError(text);
     }
+  }
+
+  /**
+   * The 30 s wait ran out: keep checking every 2 s for up to 3 more minutes.
+   * When the execution finishes, update the status, the note and the messages.
+   * Opening another conversation (or leaving the page) stops it.
+   */
+  async function watchUntilFinished(conversation, executionId, decision) {
+    watcher.current?.abort();
+    const controller = new AbortController();
+    watcher.current = controller;
+    let result;
+    try {
+      result = await pollExecution((id) => api.execution(token, id), executionId, {
+        until: FINISHED,
+        intervalMs: WATCH_POLL_MS,
+        timeoutMs: WATCH_TIMEOUT_MS,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      describeError(err, ""); // a 401 still sends the user to the login page
+      return;
+    } finally {
+      if (watcher.current === controller) watcher.current = null;
+    }
+    if (result.timedOut || result.stopped || activeConversation.current !== conversation) return;
+    setStatus(result.status);
+    setDecisionNote(
+      decisionMessage(decision, {
+        status: result.status,
+        timedOut: false,
+        errorMessage: result.detail?.error_message,
+      }),
+    );
+    await refreshAfterDecision(conversation);
   }
 
   const noteClass =
@@ -350,7 +415,7 @@ export default function ChatPage() {
         </section>
         <section className="card">
           <h2>Messages</h2>
-          <div className="messages">
+          <div className="messages" ref={messagesBox}>
             {messages.map((item) => (
               <div key={item.id} className="message">
                 <strong>{item.role}</strong>
@@ -366,6 +431,7 @@ export default function ChatPage() {
               approval={pending.approval}
               loading={pending.loading}
               error={pending.error}
+              notFound={pending.notFound}
               onDecide={decide}
             />
           )}

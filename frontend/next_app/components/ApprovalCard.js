@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useRef, useState } from "react";
 import { REASON_MAX_CHARS, validateDecision } from "@/lib/approvalFlow";
 import { expiresIn, summarizeApproval } from "@/lib/approvalSummary";
@@ -10,7 +11,7 @@ import { expiresIn, summarizeApproval } from "@/lib/approvalSummary";
  * `onDecide(decision, reason)` must not throw: the page shows its own errors
  * through `error`.
  */
-export default function ApprovalCard({ isManager, approval, loading, error, onDecide }) {
+export default function ApprovalCard({ isManager, approval, loading, error, notFound, onDecide }) {
   const [reason, setReason] = useState("");
   const [formError, setFormError] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -52,6 +53,12 @@ export default function ApprovalCard({ isManager, approval, loading, error, onDe
         {expiry && <span className="muted">{expiry}</span>}
       </div>
       {loading && <p className="muted">Loading the approval request...</p>}
+      {notFound && !loading && (
+        <p className="approval-missing">
+          The approval request could not be loaded here.{" "}
+          <Link href="/approvals">Open the Approvals page</Link> to decide it.
+        </p>
+      )}
       {summary && (
         <>
           <ul className="approval-lines">

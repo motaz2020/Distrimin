@@ -11,6 +11,7 @@ import {
   findPendingApproval,
   isActiveExecutionConflict,
   latestExecutionId,
+  lookupPendingApproval,
   readableError,
   validateDecision,
 } from "../lib/approvalFlow.js";
@@ -70,6 +71,63 @@ test("findPendingApproval matches on execution_id", () => {
   assert.equal(findPendingApproval(list, "exec-2")?.id, "ap-2");
   assert.equal(findPendingApproval(list, "exec-9"), null);
   assert.equal(findPendingApproval(null, "exec-1"), null);
+});
+
+test("lookupPendingApproval retries until the approval appears in the pending list", async () => {
+  const lists = [[], [{ id: "ap-x", execution_id: "other" }], [{ id: "ap-1", execution_id: "exec-1" }]];
+  const sleeps = [];
+  let calls = 0;
+  const found = await lookupPendingApproval(
+    async () => {
+      calls += 1;
+      return lists.shift() ?? [];
+    },
+    "exec-1",
+    { sleep: async (ms) => sleeps.push(ms) },
+  );
+  assert.equal(found?.id, "ap-1");
+  assert.equal(calls, 3);
+  assert.deepEqual(sleeps, [1000, 1000]);
+});
+
+test("lookupPendingApproval gives up after 5 tries", async () => {
+  let calls = 0;
+  const found = await lookupPendingApproval(
+    async () => {
+      calls += 1;
+      return [];
+    },
+    "exec-1",
+    { sleep: async () => {} },
+  );
+  assert.equal(found, null);
+  assert.equal(calls, 5);
+});
+
+test("lookupPendingApproval stops when the user leaves the conversation", async () => {
+  let calls = 0;
+  let left = false;
+  const found = await lookupPendingApproval(
+    async () => {
+      calls += 1;
+      left = true; // the user opens another conversation after the first try
+      return [];
+    },
+    "exec-1",
+    { sleep: async () => {}, isCancelled: () => left },
+  );
+  assert.equal(found, null);
+  assert.equal(calls, 1);
+});
+
+test("lookupPendingApproval lets API errors through (the page shows them)", async () => {
+  const boom = new ApiError("Not allowed", { status: 403 });
+  await assert.rejects(
+    lookupPendingApproval(async () => {
+      throw boom;
+    }, "exec-1", { sleep: async () => {} }),
+    (error) => error === boom,
+  );
 });
 
 test("approvalIdFromFrame reads live and replayed approval_required frames", () => {
