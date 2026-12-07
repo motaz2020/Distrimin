@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { api, ApiError } from "@/lib/api";
+import { canOpen } from "@/lib/roles";
 import { readToken, readUser } from "@/lib/session";
 import { rowsOf, valueOrDash } from "@/lib/format";
 
@@ -42,7 +43,7 @@ export default function DashboardsPage() {
       router.replace("/login");
       return;
     }
-    if (!["manager", "sales_rep"].includes(user?.role)) {
+    if (!canOpen(user, "/dashboards")) {
       router.replace("/chat");
       return;
     }

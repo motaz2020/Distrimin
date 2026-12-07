@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { api, ApiError } from "@/lib/api";
+import { canOpen } from "@/lib/roles";
 import { readToken, readUser } from "@/lib/session";
 import { rowsOf, valueOrDash } from "@/lib/format";
 
@@ -27,7 +28,7 @@ export default function ApprovalsPage() {
       router.replace("/login");
       return;
     }
-    if (user?.role !== "manager") {
+    if (!canOpen(user, "/approvals")) {
       router.replace("/chat");
       return;
     }
