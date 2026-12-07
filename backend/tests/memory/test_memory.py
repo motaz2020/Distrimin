@@ -486,3 +486,28 @@ def test_prompt_block_is_capped_at_ten_facts_and_1500_chars() -> None:
     assert short_block.count("\n- ") == 10
     assert "fact 9" in short_block and "fact 10" not in short_block
     assert RetailerAgent._memory_block([]) == ""
+
+
+def test_memory_block_says_when_notes_may_be_used() -> None:
+    # Regression: a "morning deliveries" note was used to comment on 09:00 order times.
+    # A unit test can only check the prompt text, not that the model obeys it.
+    from app.agents.retailer.agent import MEMORY_USAGE_RULE
+
+    assert "only when the current question is directly about" in MEMORY_USAGE_RULE
+    assert "Never use a note to interpret or comment on orders" in MEMORY_USAGE_RULE
+    assert "never say or imply that a note has changed or will change" in MEMORY_USAGE_RULE
+
+    block = RetailerAgent._memory_block(["I prefer morning deliveries"])
+    assert block.split("\n") == [
+        MEMORY_NOTICE,
+        "- I prefer morning deliveries",
+        MEMORY_USAGE_RULE,
+    ]
+
+    # The rule counts toward the 1,500-character cap and is never cut off.
+    long_block = RetailerAgent._memory_block(["y" * 300 for _ in range(10)])
+    assert len(long_block) <= MEMORY_BLOCK_MAX_CHARS
+    assert long_block.endswith(MEMORY_USAGE_RULE)
+
+    # Without saved notes the prompt has no memory text at all.
+    assert MEMORY_USAGE_RULE not in RetailerAgent._user_prompt("Show me my recent orders.", [])
