@@ -9,6 +9,7 @@ run, so there is no cross-request state.
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -39,6 +40,21 @@ _SKU_DASHES = str.maketrans({ch: "-" for ch in "\u2010\u2011\u2012\u2013\u2014\u
 def normalize_sku(value: str) -> str:
     """Plain-ASCII form of a SKU: Unicode dashes -> "-", no whitespace, upper case."""
     return "".join(value.translate(_SKU_DASHES).split()).upper()
+
+
+# A product code such as BAK-002: 2 to 5 letters, a dash, 2 or more digits.
+_SKU_SHAPE = re.compile(r"^[A-Z]{2,5}-\d{2,}$")
+# The same code written with a space instead of the dash, such as "bak 002".
+_SKU_SPACED = re.compile(r"^([A-Za-z]{2,5})\s+(\d{2,})$")
+
+
+def sku_in_name(name: str) -> str | None:
+    """The SKU when a whole name is a product code (the model put it in "name"), else None."""
+    spaced = _SKU_SPACED.match(name.strip())
+    if spaced:
+        return f"{spaced.group(1)}-{spaced.group(2)}".upper()
+    normalized = normalize_sku(name)
+    return normalized if _SKU_SHAPE.match(normalized) else None
 
 
 def _payload(value: object) -> str:
@@ -98,6 +114,11 @@ def build_retailer_tools(session: AsyncSession, principal: Principal) -> list[Ba
             raise ValidationError("Provide sku or name")
         products = await service.products(limit=500)
         matches = _find_products(products, name, sku)
+        # The model sometimes sends a code like "BAK-002" as the name: search it as a SKU too.
+        name_sku = sku_in_name(name) if name else None
+        if name_sku:
+            by_sku = [p for p in _find_products(products, None, name_sku) if p not in matches]
+            matches = (by_sku + matches)[:MAX_TOOL_ROWS]
         if not matches:
             return _payload({"count": 0, "products": [], "message": "No matching product found"})
         return _payload(
@@ -211,7 +232,10 @@ def build_retailer_tools(session: AsyncSession, principal: Principal) -> list[Ba
         StructuredTool.from_function(
             coroutine=lookup_product,
             name="lookup_product",
-            description="Look up product details by SKU or name. Returns only catalog data.",
+            description=(
+                "Look up product details by SKU or name. Returns only catalog data. "
+                "Put product codes like BAK-002 in the sku argument."
+            ),
         ),
         StructuredTool.from_function(
             coroutine=lookup_purchase_history,
