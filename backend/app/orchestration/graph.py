@@ -19,6 +19,7 @@ from app.approvals.models import AgentExecution, ApprovalRequest, AuditLog
 from app.approvals.service import ApprovalService
 from app.auth.dependencies import Principal
 from app.auth.enums import RoleName
+from app.business.service import ANALYST_ROLES
 from app.business.models import Warehouse
 from app.chat.enums import (
     AgentSlug,
@@ -48,7 +49,8 @@ KEYWORDS: dict[AgentSlug, tuple[str, ...]] = {
         "next month",
         "predict",
         "توقع",
-        "الطلب",
+        "الطلب على",
+        "حجم الطلب",
         "الشهر القادم",
     ),
     AgentSlug.INVENTORY: (
@@ -66,7 +68,7 @@ KEYWORDS: dict[AgentSlug, tuple[str, ...]] = {
         "delivery",
         "deliveries",
         "dispatch",
-        "طريق",
+        "مسار",
         "توصيل",
         "شحن",
     ),
@@ -92,6 +94,18 @@ KEYWORDS: dict[AgentSlug, tuple[str, ...]] = {
     ),
 }
 
+# Roles each agent accepts. This mirrors the agents' own service checks (pricing
+# review and BusinessService inventory/deliveries/warehouses/vehicles), so a user
+# is never routed to an agent that will refuse them. Routing only: the services
+# still enforce every permission.
+AGENT_ROLES: dict[str, frozenset[RoleName]] = {
+    AgentSlug.FORECASTING.value: frozenset(RoleName),
+    AgentSlug.INVENTORY.value: frozenset(ANALYST_ROLES),
+    AgentSlug.ROUTING.value: frozenset(ANALYST_ROLES),
+    AgentSlug.PRICING.value: frozenset(ANALYST_ROLES),
+    AgentSlug.RETAILER.value: frozenset(RoleName),
+}
+
 
 def _state_intent(state: OrchestratorState) -> list[str]:
     # "remember that ..." goes only to the Retailer Agent, even in direct mode, so
@@ -108,12 +122,14 @@ def _state_intent(state: OrchestratorState) -> list[str]:
     ]
     if not detected:
         return [AgentSlug.RETAILER.value]
-    # A request that matches a deterministic agent must not also start the LLM
-    # Retailer Agent ("routes for today's orders", "pricing for all products").
-    deterministic = [slug for slug in detected if slug != AgentSlug.RETAILER.value]
     role = (state.get("principal") or {}).get("role")
-    if deterministic and role in {RoleName.MANAGER.value, RoleName.SALES_REP.value}:
-        detected = deterministic
+    # Keep only agents this role may use ("price of BAK-002" must not send a
+    # retailer to pricing, which refuses retailers).
+    allowed = [s for s in detected if role in {r.value for r in AGENT_ROLES[s]}]
+    # A request that matches a deterministic agent must not also start the LLM
+    # Retailer Agent; if no deterministic agent is left, the Retailer answers.
+    deterministic = [s for s in allowed if s != AgentSlug.RETAILER.value]
+    detected = deterministic or [AgentSlug.RETAILER.value]
     if AgentSlug.INVENTORY.value in detected and AgentSlug.FORECASTING.value not in detected:
         # Inventory recommendations are derived from a forecast.
         detected.insert(0, AgentSlug.FORECASTING.value)
