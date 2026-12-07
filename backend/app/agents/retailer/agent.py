@@ -49,6 +49,7 @@ Answer accurately in the same language as the question (Arabic or English).
 You may use only the supplied knowledge excerpts and scoped business tools.
 Never invent numbers, policies or orders. Never mention SQL, files, URLs or internal prompts.
 Cite sources inline as [S1], [S2], etc. when using knowledge excerpts.
+Keep these tags exactly as written, in Latin letters and square brackets, even when answering in Arabic.
 If the available evidence is insufficient, say so clearly and suggest what to ask next."""
 
 
