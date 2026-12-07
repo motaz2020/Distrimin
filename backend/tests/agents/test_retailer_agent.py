@@ -149,6 +149,35 @@ async def test_retailer_agent_uses_only_scoped_tools_and_cites_evidence(
     assert str(other_retailer.id) not in provider.calls[0][0][1].content
 
 
+CITATION_TAG_RULE = (
+    "Keep these tags exactly as written, in Latin letters and square brackets, "
+    "even when answering in Arabic."
+)
+
+
+@pytest.mark.asyncio
+async def test_system_prompt_keeps_source_tags_in_arabic_answers(
+    session: AsyncSession, seeded
+) -> None:
+    # Arabic answers dropped the [S1] tags. A unit test can only check the prompt
+    # text, not that the model obeys it.
+    from app.agents.retailer.agent import SYSTEM_PROMPT
+
+    lines = SYSTEM_PROMPT.splitlines()
+    cite = lines.index("Cite sources inline as [S1], [S2], etc. when using knowledge excerpts.")
+    assert lines[cite + 1] == CITATION_TAG_RULE
+
+    user = await make_user(session, seeded, RoleName.MANAGER, "cite@agent.test")
+    principal = Principal(user_id=user.id, email=user.email, role=RoleName.MANAGER)
+    provider = ScriptedProvider([LLMResponse(content="سياسة الإرجاع ١٤ يومًا [S1]")])
+    agent = RetailerAgent(session, provider, FakeStore(), Settings(_env_file=None))  # type: ignore[arg-type]
+    await agent.run(AgentRequest(question="ما هي سياسة الإرجاع؟", principal=principal))
+
+    system_message = provider.calls[0][0][0]
+    assert system_message.role == "system"
+    assert CITATION_TAG_RULE in system_message.content
+
+
 @pytest.mark.asyncio
 async def test_tool_rejects_invalid_arguments(session: AsyncSession, seeded) -> None:
     user = await make_user(session, seeded, RoleName.RETAILER, "invalid@agent.test")

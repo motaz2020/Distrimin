@@ -13,12 +13,13 @@ from langgraph.types import interrupt
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agents.base import AgentRequest, AgentResult
+from app.agents.base import AgentRequest, AgentResult, HistoryMessage
 from app.approvals.enums import ApprovalStatus, OperationType
-from app.approvals.models import ApprovalRequest, AuditLog
+from app.approvals.models import AgentExecution, ApprovalRequest, AuditLog
 from app.approvals.service import ApprovalService
 from app.auth.dependencies import Principal
 from app.auth.enums import RoleName
+from app.business.service import ANALYST_ROLES
 from app.business.models import Warehouse
 from app.chat.enums import (
     AgentSlug,
@@ -32,6 +33,7 @@ from app.chat.models import Message
 from app.chat.service import ChatService
 from app.core.errors import ValidationError
 from app.core.logging import get_logger
+from app.memory.service import MemoryService, parse_remember_command
 from app.observability.langfuse import observed
 from app.observability.metrics import AGENT_DURATION, AGENT_FAILURES
 from app.orchestration.actions import ActionExecutor
@@ -47,7 +49,8 @@ KEYWORDS: dict[AgentSlug, tuple[str, ...]] = {
         "next month",
         "predict",
         "توقع",
-        "الطلب",
+        "الطلب على",
+        "حجم الطلب",
         "الشهر القادم",
     ),
     AgentSlug.INVENTORY: (
@@ -65,7 +68,7 @@ KEYWORDS: dict[AgentSlug, tuple[str, ...]] = {
         "delivery",
         "deliveries",
         "dispatch",
-        "طريق",
+        "مسار",
         "توصيل",
         "شحن",
     ),
@@ -91,8 +94,24 @@ KEYWORDS: dict[AgentSlug, tuple[str, ...]] = {
     ),
 }
 
+# Roles each agent accepts. This mirrors the agents' own service checks (pricing
+# review and BusinessService inventory/deliveries/warehouses/vehicles), so a user
+# is never routed to an agent that will refuse them. Routing only: the services
+# still enforce every permission.
+AGENT_ROLES: dict[str, frozenset[RoleName]] = {
+    AgentSlug.FORECASTING.value: frozenset(RoleName),
+    AgentSlug.INVENTORY.value: frozenset(ANALYST_ROLES),
+    AgentSlug.ROUTING.value: frozenset(ANALYST_ROLES),
+    AgentSlug.PRICING.value: frozenset(ANALYST_ROLES),
+    AgentSlug.RETAILER.value: frozenset(RoleName),
+}
+
 
 def _state_intent(state: OrchestratorState) -> list[str]:
+    # "remember that ..." goes only to the Retailer Agent, even in direct mode, so
+    # words inside the fact (e.g. "deliveries") never start a business agent.
+    if parse_remember_command(state.get("user_message", "")) is not None:
+        return [AgentSlug.RETAILER.value]
     if state.get("mode") == ChatMode.DIRECT.value and state.get("selected_agent"):
         return [str(state["selected_agent"])]
     text = state.get("user_message", "").lower()
@@ -103,6 +122,14 @@ def _state_intent(state: OrchestratorState) -> list[str]:
     ]
     if not detected:
         return [AgentSlug.RETAILER.value]
+    role = (state.get("principal") or {}).get("role")
+    # Keep only agents this role may use ("price of BAK-002" must not send a
+    # retailer to pricing, which refuses retailers).
+    allowed = [s for s in detected if role in {r.value for r in AGENT_ROLES[s]}]
+    # A request that matches a deterministic agent must not also start the LLM
+    # Retailer Agent; if no deterministic agent is left, the Retailer answers.
+    deterministic = [s for s in allowed if s != AgentSlug.RETAILER.value]
+    detected = deterministic or [AgentSlug.RETAILER.value]
     if AgentSlug.INVENTORY.value in detected and AgentSlug.FORECASTING.value not in detected:
         # Inventory recommendations are derived from a forecast.
         detected.insert(0, AgentSlug.FORECASTING.value)
@@ -169,6 +196,26 @@ async def route_request(
     return {"intent": intent}
 
 
+async def _load_history(
+    session: AsyncSession,
+    deps: OrchestrationDependencies,
+    principal: Principal,
+    conversation_id: uuid.UUID,
+    execution_id: uuid.UUID,
+) -> list[HistoryMessage]:
+    """Short-term memory for the Retailer Agent; ownership is checked first."""
+    execution = await session.get(AgentExecution, execution_id)
+    if execution is None or execution.conversation_id != conversation_id:
+        raise ValidationError("Execution does not belong to this conversation")
+    return await ChatService(session, deps.event_bus).recent_history(
+        conversation_id,
+        principal,
+        current_message_id=execution.message_id,
+        max_messages=deps.settings.memory_window_messages,
+        max_chars=deps.settings.memory_window_max_chars,
+    )
+
+
 @observed(name="orchestrator.agents", as_type="agent")
 async def run_agents(
     state: OrchestratorState, *, deps: OrchestrationDependencies
@@ -177,12 +224,23 @@ async def run_agents(
     results: list[dict[str, Any]] = []
     errors: list[str] = list(state.get("errors", []))
     execution_id = uuid.UUID(state["execution_id"])
+    conversation_id = uuid.UUID(state["conversation_id"])
 
     for slug_value in state.get("intent", []):
         started = time.perf_counter()
         try:
             slug = AgentSlug(slug_value)
             async with deps.session_factory() as session:
+                history: list[HistoryMessage] = []
+                memories: list[str] = []
+                if slug == AgentSlug.RETAILER:
+                    history = await _load_history(
+                        session, deps, request_principal, conversation_id, execution_id
+                    )
+                    # Scoped to the requesting user's id; never another user's facts.
+                    memories = await MemoryService(session).recent_for_prompt(
+                        request_principal
+                    )
                 agent = deps.agent_factory(slug, session)
                 if hasattr(agent, "__await__"):
                     agent = await agent  # type: ignore[misc]
@@ -191,9 +249,11 @@ async def run_agents(
                         question=state["user_message"],
                         principal=request_principal,
                         mode=state["mode"],
-                        conversation_id=uuid.UUID(state["conversation_id"]),
+                        conversation_id=conversation_id,
                         execution_id=execution_id,
                         metadata=dict(state.get("metadata", {})),
+                        history=history,
+                        memories=memories,
                     )
                 )
                 payload = result.model_dump(mode="json")

@@ -43,6 +43,9 @@ class LLMMessage:
     content: str
     tool_call_id: str | None = None
     name: str | None = None
+    # For an assistant turn that requested tools: the calls it made, so each
+    # following tool result can be matched to its call (id and function name).
+    tool_calls: tuple[LLMToolCall, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,13 +81,21 @@ def _to_langchain_message(message: LLMMessage) -> BaseMessage:
     if message.role == "user":
         return HumanMessage(content=message.content)
     if message.role == "assistant":
-        return AIMessage(content=message.content)
+        return AIMessage(
+            content=message.content,
+            tool_calls=[
+                {"id": call.id, "name": call.name, "args": call.args, "type": "tool_call"}
+                for call in message.tool_calls
+            ],
+        )
     if message.tool_call_id is None:
         raise ValidationError("Tool messages require a tool_call_id")
     return ToolMessage(
         content=message.content,
         tool_call_id=message.tool_call_id,
         name=message.name,
+        # langchain_groq only sends "name" from additional_kwargs.
+        additional_kwargs={"name": message.name} if message.name else {},
     )
 
 
