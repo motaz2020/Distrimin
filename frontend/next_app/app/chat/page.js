@@ -1,10 +1,22 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { api, ApiError } from "@/lib/api";
-import { readToken } from "@/lib/session";
-import { streamAndRunExecution } from "@/lib/sse";
+import ApprovalCard from "@/components/ApprovalCard";
+import { api } from "@/lib/api";
+import {
+  WAITING_NOTICE,
+  approvalIdFromFrame,
+  decisionMessage,
+  findAwaitingExecution,
+  findPendingApproval,
+  isActiveExecutionConflict,
+  readableError,
+} from "@/lib/approvalFlow";
+import { rowsOf } from "@/lib/format";
+import { normalizeRole } from "@/lib/roles";
+import { readToken, readUser } from "@/lib/session";
+import { pollExecution, streamAndRunExecution } from "@/lib/sse";
 import { statusFromFrame, statusLabel, statusTone } from "@/lib/status";
 
 const AGENTS = [
@@ -17,10 +29,20 @@ const AGENTS = [
 
 // The chat stops waiting at these statuses (awaiting_approval: paused for a manager).
 const TERMINAL = new Set(["completed", "failed", "cancelled", "awaiting_approval"]);
+// After a decision, wait for one of these (awaiting_approval is not finished).
+const FINISHED = new Set(["completed", "failed", "cancelled"]);
+const DECISION_POLL_MS = 1000;
+const DECISION_TIMEOUT_MS = 30000;
+
+function currentUserIsManager() {
+  return normalizeRole(readUser()?.role) === "manager";
+}
 
 export default function ChatPage() {
   const router = useRouter();
   const [token, setToken] = useState(null);
+  const [isManager, setIsManager] = useState(false);
+  const [debug, setDebug] = useState(false);
   const [conversations, setConversations] = useState([]);
   const [conversationId, setConversationId] = useState(null);
   const [messages, setMessages] = useState([]);
@@ -32,6 +54,15 @@ export default function ChatPage() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState(null);
+  // { executionId, approval, loading, error } while the conversation waits for a manager.
+  const [pending, setPending] = useState(null);
+  const [blocked, setBlocked] = useState(false);
+  const [decisionNote, setDecisionNote] = useState(null);
+  // The conversation on screen, so late answers for another one are ignored.
+  const activeConversation = useRef(null);
+
+  /** Readable text for an error, or null when it needs no message. */
+  const describeError = useCallback((err, fallback) => readableError(err, fallback), []);
 
   const guard = useCallback(() => {
     const current = readToken();
@@ -49,15 +80,88 @@ export default function ChatPage() {
 
   const refreshMessages = useCallback(async (currentToken, id) => {
     const data = await api.messages(currentToken, id);
-    setMessages(Array.isArray(data) ? data : data.items || []);
+    const list = Array.isArray(data) ? data : data.items || [];
+    if (activeConversation.current === id) setMessages(list);
+    return list;
   }, []);
+
+  /** Show the waiting card; managers also get the approval request itself. */
+  const showPending = useCallback(
+    async (currentToken, conversation, executionId, approvalId) => {
+      setStatus("awaiting_approval");
+      if (!currentUserIsManager()) {
+        setPending({ executionId, approval: null, loading: false, error: "" });
+        return;
+      }
+      setPending({ executionId, approval: null, loading: true, error: "" });
+      let approval = null;
+      let problem = "";
+      try {
+        approval = approvalId
+          ? await api.approval(currentToken, approvalId)
+          : findPendingApproval(rowsOf(await api.approvals(currentToken, "pending")), executionId);
+        if (!approval) {
+          problem = "This approval request was not found. Open the Approvals page to decide it.";
+        } else if (approval.status !== "pending") {
+          problem = `This approval request is already ${approval.status}.`;
+          approval = null;
+        }
+      } catch (err) {
+        problem = describeError(err, "Could not load the approval request.");
+        if (problem === null) return;
+      }
+      if (activeConversation.current !== conversation) return;
+      setPending({ executionId, approval, loading: false, error: problem });
+    },
+    [describeError],
+  );
+
+  /** After opening a conversation (or a page reload): is it waiting for approval? */
+  const checkConversation = useCallback(
+    async (currentToken, conversation, list) => {
+      const found = await findAwaitingExecution(list, (id) => api.execution(currentToken, id));
+      if (activeConversation.current !== conversation) return;
+      if (found) await showPending(currentToken, conversation, found.executionId, null);
+      else setPending(null);
+    },
+    [showPending],
+  );
 
   useEffect(() => {
     const current = guard();
     if (!current) return;
     setToken(current);
-    refreshConversations(current).catch((err) => setError(err.message));
-  }, [guard, refreshConversations]);
+    setIsManager(currentUserIsManager());
+    setDebug(new URLSearchParams(window.location.search).get("debug") === "1");
+    refreshConversations(current).catch((err) => {
+      const text = describeError(err, "Could not load your conversations.");
+      if (text) setError(text);
+    });
+  }, [guard, refreshConversations, describeError]);
+
+  function resetConversationState(id) {
+    activeConversation.current = id;
+    setConversationId(id);
+    setError("");
+    setEvents([]);
+    setStatus(null);
+    setPending(null);
+    setBlocked(false);
+    setDecisionNote(null);
+  }
+
+  async function openConversation(id) {
+    if (!token) return;
+    resetConversationState(id);
+    try {
+      const list = await refreshMessages(token, id);
+      if (activeConversation.current !== id) return;
+      await checkConversation(token, id, list);
+    } catch (err) {
+      const text = describeError(err, "Could not load this conversation.");
+      if (text && activeConversation.current === id) setError(text);
+    }
+  }
 
   async function createConversation(event) {
     event.preventDefault();
@@ -68,41 +172,134 @@ export default function ChatPage() {
         mode,
         agent_slug: mode === "direct" ? agent : null,
       });
-      setConversationId(created.id);
+      resetConversationState(created.id);
+      setMessages([]);
       setTitle("");
       await refreshConversations(token);
       await refreshMessages(token, created.id);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Unable to create conversation");
+      const text = describeError(err, "Unable to create conversation");
+      if (text) setError(text);
     }
   }
 
   async function send(event) {
     event.preventDefault();
-    if (!token || !conversationId || !question.trim() || busy) return;
+    if (!token || !conversationId || !question.trim() || busy || pending) return;
+    const conversation = conversationId;
+    let finalStatus = null;
+    let approvalId = null;
     setBusy(true);
     setError("");
     setEvents([]);
     setStatus(null);
+    setBlocked(false);
+    setDecisionNote(null);
     try {
-      await streamAndRunExecution(
+      const executionId = await streamAndRunExecution(
         token,
-        conversationId,
+        conversation,
         { content: question, mode, agent_slug: mode === "direct" ? agent : null },
-        ({ event: name, data }) => {
-          setEvents((current) => [...current, { name, data }]);
-          setStatus((current) => statusFromFrame({ event: name, data }, current));
-          if (TERMINAL.has(statusFromFrame({ event: name, data }, null))) setBusy(false);
+        (frame) => {
+          setEvents((current) => [...current, { name: frame.event, data: frame.data }]);
+          finalStatus = statusFromFrame(frame, finalStatus);
+          approvalId = approvalIdFromFrame(frame) ?? approvalId;
+          setStatus((current) => statusFromFrame(frame, current));
+          if (TERMINAL.has(statusFromFrame(frame, null))) setBusy(false);
         },
       );
       setQuestion("");
-      await refreshMessages(token, conversationId);
+      await refreshMessages(token, conversation);
+      if (
+        finalStatus === "awaiting_approval" &&
+        executionId &&
+        activeConversation.current === conversation
+      ) {
+        await showPending(token, conversation, executionId, approvalId);
+      }
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Stream failed");
+      if (isActiveExecutionConflict(err)) {
+        // The backend refused to start: an earlier execution is still active.
+        setBlocked(true);
+        setStatus(null);
+        try {
+          const list = await refreshMessages(token, conversation);
+          await checkConversation(token, conversation, list);
+        } catch (inner) {
+          const text = describeError(inner, "Could not reload this conversation.");
+          if (text) setError(text);
+        }
+      } else {
+        const text = describeError(err, "Sending the message failed. Please try again.");
+        if (text) setError(text);
+      }
     } finally {
       setBusy(false);
     }
   }
+
+  /** Called by the card; never throws (the card shows pending.error). */
+  async function decide(decision, reason) {
+    const conversation = conversationId;
+    const current = pending;
+    if (!token || !current?.approval) return;
+    setPending((value) => value && { ...value, error: "" });
+    setDecisionNote(null);
+
+    let response;
+    try {
+      response = await api.decideApproval(token, current.approval.id, decision, reason);
+    } catch (err) {
+      const text = describeError(err, "Could not send the decision. Please try again.");
+      if (text) setPending((value) => value && { ...value, error: text });
+      return;
+    }
+
+    let result;
+    const immediate = response?.execution;
+    if (immediate && FINISHED.has(immediate.status)) {
+      result = { status: immediate.status, detail: immediate, timedOut: false };
+    } else {
+      try {
+        result = await pollExecution(
+          (id) => api.execution(token, id),
+          current.executionId,
+          {
+            until: FINISHED,
+            intervalMs: DECISION_POLL_MS,
+            timeoutMs: DECISION_TIMEOUT_MS,
+            onPoll: (detail) => {
+              if (activeConversation.current === conversation) setStatus(detail.status);
+            },
+          },
+        );
+      } catch (err) {
+        if (describeError(err, "") === null) return;
+        result = { status: null, detail: null, timedOut: true };
+      }
+    }
+    if (activeConversation.current !== conversation) return;
+
+    setPending(null);
+    setBlocked(false);
+    setStatus(result.status);
+    setDecisionNote(
+      decisionMessage(decision, {
+        status: result.status,
+        timedOut: result.timedOut,
+        errorMessage: result.detail?.error_message,
+      }),
+    );
+    try {
+      await refreshMessages(token, conversation);
+    } catch (err) {
+      const text = describeError(err, "Could not reload the messages.");
+      if (text) setError(text);
+    }
+  }
+
+  const noteClass =
+    decisionNote?.tone === "error" ? "error" : decisionNote?.tone === "warning" ? "warning" : "notice";
 
   return (
     <main className="shell">
@@ -133,7 +330,7 @@ export default function ChatPage() {
               <button
                 key={item.id}
                 className={conversationId === item.id ? "active" : ""}
-                onClick={() => { setConversationId(item.id); refreshMessages(token, item.id).catch((e) => setError(e.message)); }}
+                onClick={() => openConversation(item.id)}
               >
                 {item.title}
               </button>
@@ -152,24 +349,36 @@ export default function ChatPage() {
             ))}
             {messages.length === 0 && <p className="notice">Select a conversation to begin.</p>}
           </div>
+          {pending && (
+            <ApprovalCard
+              key={pending.executionId}
+              isManager={isManager}
+              approval={pending.approval}
+              loading={pending.loading}
+              error={pending.error}
+              onDecide={decide}
+            />
+          )}
+          {decisionNote && <div className={noteClass}>{decisionNote.text}</div>}
           {status && (
             <p className={`status ${statusTone(status)}`}>Status: {statusLabel(status)}</p>
           )}
+          {(pending || blocked) && <div className="warning">{WAITING_NOTICE}</div>}
           <form onSubmit={send}>
             <textarea
               placeholder="Ask a question..."
               value={question}
               onChange={(e) => setQuestion(e.target.value)}
               rows={3}
-              disabled={!conversationId || busy}
+              disabled={!conversationId || busy || Boolean(pending)}
             />
-            <button className="primary" disabled={!conversationId || busy} type="submit">
+            <button className="primary" disabled={!conversationId || busy || Boolean(pending)} type="submit">
               {busy ? "Running..." : "Send"}
             </button>
           </form>
         </section>
       </div>
-      {events.length > 0 && (
+      {debug && events.length > 0 && (
         <section className="card">
           <h2>Execution events</h2>
           <div className="list">

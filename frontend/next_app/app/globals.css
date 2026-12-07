@@ -68,6 +68,15 @@ button:disabled { opacity: 0.6; cursor: not-allowed; }
 .status.waiting { color: #8a4b00; background: #fff4e0; }
 .status.done { color: #17603e; background: #eafaf2; }
 .status.failed { color: #b42318; background: #fff1f0; }
+.warning { color: #8a4b00; background: #fff4e0; padding: 10px; border-radius: 8px; margin: 10px 0; }
+button.danger { background: #fff; color: #b42318; border-color: #f0b8b2; }
+.approval-card { border: 1px solid #f3d19c; background: #fffbf3; border-radius: 10px; padding: 12px 14px; margin: 12px 0; }
+.approval-head { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.approval-lines { margin: 10px 0; padding-left: 20px; }
+.approval-lines li { margin: 4px 0; }
+.approval-waiting { margin: 0; font-weight: 600; color: #8a4b00; }
+.approval-card details { margin: 8px 0; }
+.approval-card summary { cursor: pointer; font-size: 13px; color: #66708a; }
 pre { white-space: pre-wrap; word-break: break-word; font-size: 12px; }
 table { border-collapse: collapse; width: 100%; font-size: 13px; }
 th, td { border-bottom: 1px solid #eef1f7; padding: 8px; text-align: left; }
