@@ -7,60 +7,93 @@ import {
   WAITING_NOTICE,
   approvalIdFromFrame,
   decisionMessage,
-  findAwaitingExecution,
   findPendingApproval,
   isActiveExecutionConflict,
-  latestExecutionId,
   lookupPendingApproval,
+  pendingApprovalForConversation,
   readableError,
   validateDecision,
 } from "../lib/approvalFlow.js";
 
-test("latestExecutionId takes the newest message that has an execution", () => {
-  const messages = [
-    { id: "m1", role: "user", execution_id: "exec-1" },
-    { id: "m2", role: "assistant", execution_id: "exec-1" },
-    { id: "m3", role: "user", execution_id: "exec-2" },
-    { id: "m4", role: "system", execution_id: null },
-  ];
-  assert.equal(latestExecutionId(messages), "exec-2");
-  assert.equal(latestExecutionId([{ id: "m1", execution_id: null }]), null);
-  assert.equal(latestExecutionId([]), null);
-  assert.equal(latestExecutionId(undefined), null);
-});
+// Shapes as the backend returns them: GET /chat/conversations/{id}/messages
+// (MessageResult) and GET /approvals?status=pending (ApprovalResult).
+const NOW = new Date("2026-12-07T12:00:00Z");
 
-test("findAwaitingExecution skips queued executions left by a conflict", async () => {
-  const messages = [
-    { id: "m1", execution_id: "exec-old" },
-    { id: "m2", execution_id: "exec-wait" },
-    { id: "m3", execution_id: "exec-wait" },
-    { id: "m4", execution_id: "exec-orphan" },
-  ];
-  const statuses = { "exec-orphan": "queued", "exec-wait": "awaiting_approval", "exec-old": "completed" };
-  const asked = [];
-  const getExecution = async (id) => {
-    asked.push(id);
-    return { status: statuses[id] };
+function pendingApproval(overrides = {}) {
+  return {
+    id: "ap-1",
+    execution_id: "exec-1",
+    conversation_id: "conv-1",
+    operation_type: "route_dispatch",
+    payload: { execution_id: "exec-1", conversation_id: "conv-1", actions: [] },
+    status: "pending",
+    reason: null,
+    created_at: "2026-12-07T10:00:00Z",
+    expires_at: "2026-12-08T10:00:00Z",
+    is_expired: false,
+    ...overrides,
   };
-  const found = await findAwaitingExecution(messages, getExecution);
-  assert.equal(found.executionId, "exec-wait");
-  assert.deepEqual(asked, ["exec-orphan", "exec-wait"]);
+}
+
+test("bug repro: after F5 the messages cannot tell, the pending list can", () => {
+  // A conversation waiting for approval: only the user's message exists, and
+  // the backend saves it without an execution_id.
+  const messages = [
+    {
+      id: "m1",
+      role: "user",
+      content: "Plan delivery routes for today's orders.",
+      execution_id: null,
+      created_at: "2026-12-07T10:00:00Z",
+    },
+  ];
+  assert.equal(messages.some((message) => message.execution_id), false);
+
+  const found = pendingApprovalForConversation([pendingApproval()], "conv-1", NOW);
+  assert.equal(found?.id, "ap-1");
+  assert.equal(found.execution_id, "exec-1");
 });
 
-test("findAwaitingExecution stops at the first finished or running execution", async () => {
-  const messages = [
-    { id: "m1", execution_id: "exec-wait" },
-    { id: "m2", execution_id: "exec-done" },
+test("pendingApprovalForConversation matches on conversation_id only", () => {
+  const list = [
+    pendingApproval({ id: "ap-other", conversation_id: "conv-2", execution_id: "exec-2" }),
+    pendingApproval({ id: "ap-mine" }),
   ];
-  const statuses = { "exec-done": "completed", "exec-wait": "awaiting_approval" };
-  const asked = [];
-  const found = await findAwaitingExecution(messages, async (id) => {
-    asked.push(id);
-    return { status: statuses[id] };
-  });
-  assert.equal(found, null);
-  assert.deepEqual(asked, ["exec-done"]);
-  assert.equal(await findAwaitingExecution([], async () => ({ status: "x" })), null);
+  assert.equal(pendingApprovalForConversation(list, "conv-1", NOW)?.id, "ap-mine");
+  assert.equal(pendingApprovalForConversation(list, "conv-3", NOW), null);
+});
+
+test("pendingApprovalForConversation falls back to payload.conversation_id", () => {
+  const item = pendingApproval({ conversation_id: undefined });
+  assert.equal(pendingApprovalForConversation([item], "conv-1", NOW)?.id, "ap-1");
+});
+
+test("pendingApprovalForConversation returns the newest pending approval", () => {
+  const list = [
+    pendingApproval({ id: "ap-old", created_at: "2026-12-07T08:00:00Z" }),
+    pendingApproval({ id: "ap-new", created_at: "2026-12-07T11:00:00Z" }),
+    pendingApproval({ id: "ap-mid", created_at: "2026-12-07T09:30:00Z" }),
+  ];
+  assert.equal(pendingApprovalForConversation(list, "conv-1", NOW)?.id, "ap-new");
+});
+
+test("pendingApprovalForConversation ignores expired and decided approvals", () => {
+  const list = [
+    pendingApproval({ id: "ap-flagged", is_expired: true, created_at: "2026-12-07T11:59:00Z" }),
+    pendingApproval({ id: "ap-past", expires_at: "2026-12-07T11:00:00Z", created_at: "2026-12-07T11:58:00Z" }),
+    pendingApproval({ id: "ap-approved", status: "approved", created_at: "2026-12-07T11:57:00Z" }),
+    pendingApproval({ id: "ap-expired", status: "expired", created_at: "2026-12-07T11:56:00Z" }),
+  ];
+  assert.equal(pendingApprovalForConversation(list, "conv-1", NOW), null);
+  list.push(pendingApproval({ id: "ap-live", created_at: "2026-12-07T09:00:00Z" }));
+  assert.equal(pendingApprovalForConversation(list, "conv-1", NOW)?.id, "ap-live");
+});
+
+test("pendingApprovalForConversation handles missing input", () => {
+  assert.equal(pendingApprovalForConversation(null, "conv-1", NOW), null);
+  assert.equal(pendingApprovalForConversation([], "conv-1", NOW), null);
+  assert.equal(pendingApprovalForConversation([pendingApproval()], null, NOW), null);
+  assert.equal(pendingApprovalForConversation([null, {}], "conv-1", NOW), null);
 });
 
 test("findPendingApproval matches on execution_id", () => {

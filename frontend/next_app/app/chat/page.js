@@ -8,9 +8,9 @@ import {
   WAITING_NOTICE,
   approvalIdFromFrame,
   decisionMessage,
-  findAwaitingExecution,
   isActiveExecutionConflict,
   lookupPendingApproval,
+  pendingApprovalForConversation,
   readableError,
 } from "@/lib/approvalFlow";
 import { rowsOf } from "@/lib/format";
@@ -147,16 +147,41 @@ export default function ChatPage() {
     [describeError],
   );
 
-  /** After opening a conversation (or a page reload): is it waiting for approval? */
-  const checkConversation = useCallback(
-    async (currentToken, conversation, list) => {
-      const found = await findAwaitingExecution(list, (id) => api.execution(currentToken, id));
-      if (activeConversation.current !== conversation) return;
-      if (found) await showPending(currentToken, conversation, found.executionId, null);
-      else setPending(null);
-    },
-    [showPending],
-  );
+  /**
+   * After opening a conversation (or a reload): is it waiting for approval?
+   * The messages cannot tell (the backend saves the user's message without an
+   * execution_id), so managers ask the pending approvals list (manager-only)
+   * and confirm that the execution still waits. Other roles cannot check this.
+   */
+  const checkConversation = useCallback(async (currentToken, conversation) => {
+    if (!currentUserIsManager()) {
+      setPending(null);
+      return;
+    }
+    const approval = pendingApprovalForConversation(
+      rowsOf(await api.approvals(currentToken, "pending")),
+      conversation,
+    );
+    if (activeConversation.current !== conversation) return;
+    if (!approval) {
+      setPending(null);
+      return;
+    }
+    const execution = await api.execution(currentToken, approval.execution_id);
+    if (activeConversation.current !== conversation) return;
+    if (execution.status !== "awaiting_approval") {
+      setPending(null);
+      return;
+    }
+    setStatus("awaiting_approval");
+    setPending({
+      executionId: String(approval.execution_id),
+      approval,
+      loading: false,
+      error: "",
+      notFound: false,
+    });
+  }, []);
 
   useEffect(() => {
     const current = guard();
@@ -187,9 +212,9 @@ export default function ChatPage() {
     if (!token) return;
     resetConversationState(id);
     try {
-      const list = await refreshMessages(token, id);
+      await refreshMessages(token, id);
       if (activeConversation.current !== id) return;
-      await checkConversation(token, id, list);
+      await checkConversation(token, id);
     } catch (err) {
       const text = describeError(err, "Could not load this conversation.");
       if (text && activeConversation.current === id) setError(text);
@@ -256,8 +281,8 @@ export default function ChatPage() {
         setBlocked(true);
         setStatus(null);
         try {
-          const list = await refreshMessages(token, conversation);
-          await checkConversation(token, conversation, list);
+          await refreshMessages(token, conversation);
+          await checkConversation(token, conversation);
         } catch (inner) {
           const text = describeError(inner, "Could not reload this conversation.");
           if (text) setError(text);

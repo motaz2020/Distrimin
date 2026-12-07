@@ -10,35 +10,23 @@ export const APPROVED_NOT_APPLIED =
 
 export const REASON_MAX_CHARS = 1000; // backend DecisionRequest.reason max_length
 
-/** Distinct execution ids, newest first (messages come oldest first). */
-export function recentExecutionIds(messages, limit = 3) {
-  const ids = [];
-  if (!Array.isArray(messages)) return ids;
-  for (let index = messages.length - 1; index >= 0 && ids.length < limit; index -= 1) {
-    const id = messages[index]?.execution_id;
-    if (id && !ids.includes(String(id))) ids.push(String(id));
-  }
-  return ids;
-}
-
-/** Newest message that belongs to an execution. */
-export function latestExecutionId(messages) {
-  return recentExecutionIds(messages, 1)[0] ?? null;
-}
-
 /**
- * The execution to show an approval card for, or null. Starts at the newest
- * execution and skips "queued" ones: after an "already active" conflict the
- * backend leaves the new execution queued, and it must not hide an older
- * execution that is still awaiting approval.
+ * The pending approval of one conversation (newest first), or null.
+ * After a reload this is the only way to find it with existing endpoints: the
+ * backend saves the user's message without an execution_id, so the messages
+ * cannot say which execution is waiting. Skips expired requests.
  */
-export async function findAwaitingExecution(messages, getExecution, limit = 3) {
-  for (const id of recentExecutionIds(messages, limit)) {
-    const detail = await getExecution(id);
-    if (detail?.status === "awaiting_approval") return { executionId: id, detail };
-    if (detail?.status !== "queued") return null;
-  }
-  return null;
+export function pendingApprovalForConversation(approvals, conversationId, now = new Date()) {
+  if (!Array.isArray(approvals) || !conversationId) return null;
+  const wanted = String(conversationId);
+  const time = (value) => new Date(value).getTime();
+  const matches = approvals.filter((item) => {
+    if (item?.status !== "pending" || item.is_expired) return false;
+    if (String(item.conversation_id ?? item.payload?.conversation_id) !== wanted) return false;
+    return !item.expires_at || !(time(item.expires_at) <= now.getTime());
+  });
+  matches.sort((a, b) => (time(b.created_at) || 0) - (time(a.created_at) || 0));
+  return matches[0] ?? null;
 }
 
 export function findPendingApproval(approvals, executionId) {
