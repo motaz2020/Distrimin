@@ -15,7 +15,8 @@ const AGENTS = [
   ["retailer", "Retailer"],
 ];
 
-const TERMINAL = new Set(["completed", "failed", "cancelled"]);
+// The chat stops waiting at these statuses (awaiting_approval: paused for a manager).
+const TERMINAL = new Set(["completed", "failed", "cancelled", "awaiting_approval"]);
 
 export default function ChatPage() {
   const router = useRouter();
@@ -91,7 +92,7 @@ export default function ChatPage() {
         ({ event: name, data }) => {
           setEvents((current) => [...current, { name, data }]);
           setStatus((current) => statusFromFrame({ event: name, data }, current));
-          if (name === "completed" || name === "error") setBusy(false);
+          if (TERMINAL.has(statusFromFrame({ event: name, data }, null))) setBusy(false);
         },
       );
       setQuestion("");
