@@ -31,6 +31,15 @@ logger = get_logger(__name__)
 MAX_TOOL_ROWS = 25
 MAX_ORDERS_SCANNED = 1_000
 
+# Hyphen-like characters a model may write inside a SKU (often in Arabic text):
+# hyphen, non-breaking hyphen, figure dash, en dash, em dash, minus sign.
+_SKU_DASHES = str.maketrans({ch: "-" for ch in "\u2010\u2011\u2012\u2013\u2014\u2212"})
+
+
+def normalize_sku(value: str) -> str:
+    """Plain-ASCII form of a SKU: Unicode dashes -> "-", no whitespace, upper case."""
+    return "".join(value.translate(_SKU_DASHES).split()).upper()
+
 
 def _payload(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, default=str)
@@ -70,10 +79,11 @@ class _ProductStats:
 
 
 def _find_products(products: Sequence[Product], name: str | None, sku: str | None) -> list[Product]:
+    wanted_sku = normalize_sku(sku) if sku else ""
     return [
         product
         for product in products
-        if (sku and product.sku.lower() == sku.lower())
+        if (wanted_sku and normalize_sku(product.sku) == wanted_sku)
         or (name and name.lower() in product.name.lower())
     ][:MAX_TOOL_ROWS]
 
