@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { ApiError, api, request } from "../lib/api.js";
+import { ApiError, SESSION_EXPIRED_MESSAGE, api, isSessionExpired, request } from "../lib/api.js";
 
 function fakeFetch(response, status = 200) {
   return async (_url, options) => ({
@@ -76,6 +76,27 @@ test("approval(id) reads one approval", async () => {
   assert.match(calls[0].url, /\/approvals\/a1$/);
   assert.equal(calls[0].options.method, "GET");
   assert.equal(calls[0].options.headers.Authorization, "Bearer t");
+});
+
+test("isSessionExpired is true only for an API 401", async () => {
+  const original = globalThis.fetch;
+  globalThis.fetch = fakeFetch(
+    { error: { code: "TOKEN_EXPIRED", message: "Token has expired", details: null } },
+    401,
+  );
+  let caught;
+  try {
+    await api.conversations("old-token").catch((error) => {
+      caught = error;
+    });
+  } finally {
+    globalThis.fetch = original;
+  }
+  assert.equal(isSessionExpired(caught), true);
+  assert.equal(isSessionExpired(new ApiError("Not allowed", { status: 403 })), false);
+  assert.equal(isSessionExpired(new Error("401")), false);
+  assert.equal(isSessionExpired(null), false);
+  assert.equal(SESSION_EXPIRED_MESSAGE, "Your session expired. Please log in again.");
 });
 
 test("request normalizes backend error envelopes", async () => {

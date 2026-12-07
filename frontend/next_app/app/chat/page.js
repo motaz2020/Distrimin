@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import ApprovalCard from "@/components/ApprovalCard";
-import { api } from "@/lib/api";
+import { SESSION_EXPIRED_MESSAGE, api, isSessionExpired } from "@/lib/api";
 import {
   WAITING_NOTICE,
   approvalIdFromFrame,
@@ -15,7 +15,7 @@ import {
 } from "@/lib/approvalFlow";
 import { rowsOf } from "@/lib/format";
 import { normalizeRole } from "@/lib/roles";
-import { readToken, readUser } from "@/lib/session";
+import { expireSession, readToken, readUser } from "@/lib/session";
 import { pollExecution, streamAndRunExecution } from "@/lib/sse";
 import { statusFromFrame, statusLabel, statusTone } from "@/lib/status";
 
@@ -62,7 +62,17 @@ export default function ChatPage() {
   const activeConversation = useRef(null);
 
   /** Readable text for an error, or null when it needs no message. */
-  const describeError = useCallback((err, fallback) => readableError(err, fallback), []);
+  const describeError = useCallback(
+    (err, fallback) => {
+      if (isSessionExpired(err)) {
+        setError(SESSION_EXPIRED_MESSAGE);
+        expireSession(router);
+        return null;
+      }
+      return readableError(err, fallback);
+    },
+    [router],
+  );
 
   const guard = useCallback(() => {
     const current = readToken();

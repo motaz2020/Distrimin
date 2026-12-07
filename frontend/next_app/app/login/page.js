@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { api, ApiError } from "@/lib/api";
+import { api, ApiError, SESSION_EXPIRED_MESSAGE } from "@/lib/api";
 import { clearSession, readToken, saveSession } from "@/lib/session";
 
 export default function LoginPage() {
@@ -16,9 +16,12 @@ export default function LoginPage() {
   });
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [expired, setExpired] = useState(false);
 
   useEffect(() => {
     if (readToken()) router.replace("/chat");
+    // Read here, not with useSearchParams, so the page needs no Suspense boundary.
+    setExpired(new URLSearchParams(window.location.search).get("expired") === "1");
   }, [router]);
 
   async function submit(event) {
@@ -60,6 +63,7 @@ export default function LoginPage() {
           <button className={mode === "login" ? "active" : ""} onClick={() => setMode("login")}>Sign in</button>
           <button className={mode === "signup" ? "active" : ""} onClick={() => setMode("signup")}>Retailer registration</button>
         </div>
+        {expired && !error && <div className="warning">{SESSION_EXPIRED_MESSAGE}</div>}
         {error && <div className="error">{error}</div>}
         <form onSubmit={submit}>
           {mode === "signup" && (

@@ -28,6 +28,12 @@ export function clearSession() {
   localStorage.removeItem(USER_KEY);
 }
 
+/** Forget the expired session and go to the login page, which explains why. */
+export function expireSession(router) {
+  clearSession();
+  router.replace("/login?expired=1");
+}
+
 export function userRole() {
   return readUser()?.role || null;
 }

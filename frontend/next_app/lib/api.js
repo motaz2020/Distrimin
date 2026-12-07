@@ -14,6 +14,13 @@ export class ApiError extends Error {
   }
 }
 
+export const SESSION_EXPIRED_MESSAGE = "Your session expired. Please log in again.";
+
+/** A 401 from the API: the access token is missing, invalid or expired. */
+export function isSessionExpired(error) {
+  return error instanceof ApiError && error.status === 401;
+}
+
 function withParams(path, params) {
   const entries = Object.entries(params || {}).filter(
     ([, value]) => value !== undefined && value !== null && value !== "",
