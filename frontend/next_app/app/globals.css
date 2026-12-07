@@ -63,6 +63,11 @@ button:disabled { opacity: 0.6; cursor: not-allowed; }
 .messages { max-height: 420px; overflow-y: auto; display: grid; gap: 10px; }
 .message { padding: 10px 12px; border-radius: 10px; background: #f4f6fa; white-space: pre-wrap; }
 .message.user { background: #e9f0ff; }
+.status { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 13px; font-weight: 600; }
+.status.busy { color: #1d3f9e; background: #eaf0ff; }
+.status.waiting { color: #8a4b00; background: #fff4e0; }
+.status.done { color: #17603e; background: #eafaf2; }
+.status.failed { color: #b42318; background: #fff1f0; }
 pre { white-space: pre-wrap; word-break: break-word; font-size: 12px; }
 table { border-collapse: collapse; width: 100%; font-size: 13px; }
 th, td { border-bottom: 1px solid #eef1f7; padding: 8px; text-align: left; }

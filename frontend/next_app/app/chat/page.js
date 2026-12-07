@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { api, ApiError } from "@/lib/api";
 import { readToken } from "@/lib/session";
 import { streamAndRunExecution } from "@/lib/sse";
+import { statusFromFrame, statusLabel, statusTone } from "@/lib/status";
 
 const AGENTS = [
   ["forecasting", "Forecasting"],
@@ -29,6 +30,7 @@ export default function ChatPage() {
   const [question, setQuestion] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState(null);
 
   const guard = useCallback(() => {
     const current = readToken();
@@ -80,6 +82,7 @@ export default function ChatPage() {
     setBusy(true);
     setError("");
     setEvents([]);
+    setStatus(null);
     try {
       await streamAndRunExecution(
         token,
@@ -87,6 +90,7 @@ export default function ChatPage() {
         { content: question, mode, agent_slug: mode === "direct" ? agent : null },
         ({ event: name, data }) => {
           setEvents((current) => [...current, { name, data }]);
+          setStatus((current) => statusFromFrame({ event: name, data }, current));
           if (name === "completed" || name === "error") setBusy(false);
         },
       );
@@ -147,6 +151,9 @@ export default function ChatPage() {
             ))}
             {messages.length === 0 && <p className="notice">Select a conversation to begin.</p>}
           </div>
+          {status && (
+            <p className={`status ${statusTone(status)}`}>Status: {statusLabel(status)}</p>
+          )}
           <form onSubmit={send}>
             <textarea
               placeholder="Ask a question..."
