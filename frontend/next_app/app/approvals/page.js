@@ -2,8 +2,9 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { api, ApiError } from "@/lib/api";
-import { readToken, readUser } from "@/lib/session";
+import { api, ApiError, isSessionExpired } from "@/lib/api";
+import { canOpen } from "@/lib/roles";
+import { expireSession, readToken, readUser } from "@/lib/session";
 import { rowsOf, valueOrDash } from "@/lib/format";
 
 export default function ApprovalsPage() {
@@ -20,6 +21,18 @@ export default function ApprovalsPage() {
     setApprovals(rowsOf(data));
   }, []);
 
+  /** Expired session: go to the login page. Otherwise show a readable error. */
+  const fail = useCallback(
+    (err, fallback) => {
+      if (isSessionExpired(err)) {
+        expireSession(router);
+        return;
+      }
+      setError(err instanceof ApiError ? err.message : fallback);
+    },
+    [router],
+  );
+
   useEffect(() => {
     const current = readToken();
     const user = readUser();
@@ -27,13 +40,13 @@ export default function ApprovalsPage() {
       router.replace("/login");
       return;
     }
-    if (user?.role !== "manager") {
+    if (!canOpen(user, "/approvals")) {
       router.replace("/chat");
       return;
     }
     setToken(current);
-    load(current, "").catch((err) => setError(err.message));
-  }, [router, load]);
+    load(current, "").catch((err) => fail(err, "Could not load approvals"));
+  }, [router, load, fail]);
 
   async function decide(approved) {
     if (!token || !selected) return;
@@ -42,12 +55,17 @@ export default function ApprovalsPage() {
       return;
     }
     try {
-      await api.decideApproval(token, selected.id, approved, reason.trim() || null);
+      await api.decideApproval(
+        token,
+        selected.id,
+        approved ? "approve" : "reject",
+        reason.trim() || null,
+      );
       setSelected(null);
       setReason("");
       await load(token, status);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Decision failed");
+      fail(err, "Decision failed");
     }
   }
 
@@ -57,7 +75,7 @@ export default function ApprovalsPage() {
         <h1>Approvals</h1>
         {error && <div className="error">{error}</div>}
         <div className="row">
-          <select value={status} onChange={(e) => { setStatus(e.target.value); if (token) load(token, e.target.value).catch((err) => setError(err.message)); }}>
+          <select value={status} onChange={(e) => { setStatus(e.target.value); if (token) load(token, e.target.value).catch((err) => fail(err, "Could not load approvals")); }}>
             <option value="">All</option>
             <option value="pending">Pending</option>
             <option value="approved">Approved</option>
@@ -66,7 +84,7 @@ export default function ApprovalsPage() {
           </select>
         </div>
         <table>
-          <thead><tr><th>Operation</th><th>Status</th><th>Actions</th><th>Created</th></tr></thead>
+          <thead><tr><th>Operation</th><th>Status</th><th>Actions</th><th>Created</th><th>Review</th></tr></thead>
           <tbody>
             {approvals.map((item) => (
               <tr key={item.id}>
